@@ -21,6 +21,79 @@ type ApprovalButtons struct {
 	ToolName   string `json:"tool_name"`
 }
 
+// ChoiceButton configures an interactive Card 2.0 button with an arbitrary JSON value callback.
+type ChoiceButton struct {
+	Label string
+	Type  string // "primary" | "danger" | "default"
+	Value map[string]any
+}
+
+// BuildActionCardV2 builds a Feishu Card JSON 2.0 interactive payload with optional wrapped choice buttons.
+func BuildActionCardV2(title, subtitle, bodyMD, footer, color string, buttons []ChoiceButton) map[string]any {
+	if color == "" {
+		color = "blue"
+	}
+	header := map[string]any{
+		"title":    map[string]any{"tag": "plain_text", "content": title},
+		"template": color,
+	}
+	if strings.TrimSpace(subtitle) != "" {
+		header["subtitle"] = map[string]any{"tag": "plain_text", "content": strings.TrimSpace(subtitle)}
+	}
+
+	elements := []map[string]any{
+		{"tag": "markdown", "content": FormatForFeishu(bodyMD)},
+	}
+	for i := 0; i < len(buttons); i += 2 {
+		end := i + 2
+		if end > len(buttons) {
+			end = len(buttons)
+		}
+		var cols []map[string]any
+		for _, btn := range buttons[i:end] {
+			btnType := btn.Type
+			if btnType == "" {
+				btnType = "default"
+			}
+			cols = append(cols, map[string]any{
+				"tag":   "column",
+				"width": "auto",
+				"elements": []map[string]any{{
+					"tag":   "button",
+					"type":  btnType,
+					"text":  map[string]any{"tag": "plain_text", "content": btn.Label},
+					"value": btn.Value,
+				}},
+			})
+		}
+		elements = append(elements, map[string]any{
+			"tag":                "column_set",
+			"flex_mode":          "none",
+			"horizontal_spacing": "8px",
+			"columns":            cols,
+		})
+	}
+	if strings.TrimSpace(footer) != "" {
+		elements = append(elements, map[string]any{"tag": "hr"})
+		elements = append(elements, map[string]any{
+			"tag":       "markdown",
+			"text_size": "notation",
+			"content":   strings.TrimSpace(footer),
+		})
+	}
+
+	return map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"wide_screen_mode": true, "update_multi": true},
+		"header": header,
+		"body": map[string]any{
+			"direction": "vertical",
+			"padding":   "12px 12px 12px 12px",
+			"elements":  elements,
+		},
+	}
+}
+
 // FormatForFeishu sanitizes IDE file:// and conversation:// links into clean inline code.
 func FormatForFeishu(text string) string {
 	norm := strings.ReplaceAll(text, "\r\n", "\n")

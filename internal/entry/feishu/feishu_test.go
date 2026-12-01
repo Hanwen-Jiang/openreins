@@ -66,6 +66,51 @@ func TestFeishuRouterAndSessionStore(t *testing.T) {
 	if p4 := ParseMessage("lunch time?", nil, "antigravity", false); p4 != nil {
 		t.Fatalf("expected nil for unaddressed group chatter, got %+v", p4)
 	}
+
+	// Bare / localized Help & control commands
+	for _, msg := range []string{"Help", "帮助", "/help", "?", "/reins help", "/commands"} {
+		if ph := ParseMessage(msg, &q, "antigravity", true); ph == nil || ph.Action != "help" {
+			t.Fatalf("expected help for %q, got %+v", msg, ph)
+		}
+	}
+	if ph := ParseMessage("hosts", nil, "antigravity", true); ph == nil || ph.Action != "hosts" {
+		t.Fatalf("expected hosts, got %+v", ph)
+	}
+	if pr := ParseMessage("roots", nil, "antigravity", true); pr == nil || pr.Action != "roots" {
+		t.Fatalf("expected roots, got %+v", pr)
+	}
+	if ps := ParseMessage("sessions", nil, "antigravity", true); ps == nil || ps.Action != "sessions" {
+		t.Fatalf("expected sessions, got %+v", ps)
+	}
+
+	// Model picker, model switch (#N / id / effort), and permission mode
+	if pm := ParseMessage("模型", nil, "antigravity", true); pm == nil || pm.Action != "models" {
+		t.Fatalf("expected models for 模型, got %+v", pm)
+	}
+	if pm := ParseMessage("/reins model #2 high", nil, "antigravity", true); pm == nil || pm.Action != "model" || pm.TargetIndex != 2 || pm.Effort != "high" {
+		t.Fatalf("unexpected model #index plan: %+v", pm)
+	}
+	if pm := ParseMessage("/model gemini-4-hydrogen-high", nil, "antigravity", true); pm == nil || pm.Action != "model" || pm.Model != "gemini-4-hydrogen-high" {
+		t.Fatalf("unexpected explicit model plan: %+v", pm)
+	}
+	if pmode := ParseMessage("/mode plan", nil, "antigravity", true); pmode == nil || pmode.Action != "mode" || pmode.PermissionMode != "plan" {
+		t.Fatalf("unexpected mode plan: %+v", pmode)
+	}
+	store.SetModelCache("chat_1", []string{"gemini-4-hydrogen-high", "claude-opus-5-5-high"})
+	if mid, ok := store.LookupModelIndex("chat_1", 2); !ok || mid != "claude-opus-5-5-high" {
+		t.Fatalf("LookupModelIndex failed: ok=%v mid=%q", ok, mid)
+	}
+
+	// @harness routing & CLI /slash + @file mentions passthrough
+	if pa := ParseMessage("@codex", nil, "antigravity", true); pa == nil || pa.Action != "use" || pa.Harness != "codex" {
+		t.Fatalf("expected @codex switch, got %+v", pa)
+	}
+	if pa := ParseMessage("@claude /plan inspect @internal/entry/runtime.go user@example.com", nil, "antigravity", true); pa == nil || pa.Action != "run" || pa.Harness != "claude-code" || len(pa.Mentions) != 1 || pa.Mentions[0] != "internal/entry/runtime.go" {
+		t.Fatalf("unexpected @harness + @file mention plan: %+v", pa)
+	}
+	if ps := ParseMessage("/plan summarize @main.go", nil, "antigravity", true); ps == nil || ps.Action != "run" || ps.Instruction != "/plan summarize @main.go" || len(ps.Mentions) != 1 || ps.Mentions[0] != "main.go" {
+		t.Fatalf("unexpected CLI slash passthrough plan: %+v", ps)
+	}
 }
 
 func TestProtobufFrameRoundtrip(t *testing.T) {

@@ -162,6 +162,10 @@ export class HostRelayDO extends DurableObject<Env> {
       if (env.method === "host.hello" && env.params) {
         this.setMeta("host_info", JSON.stringify(env.params));
         this.broadcastStatus(true, env.params);
+        const hostId = (env.params as { host_id?: string }).host_id;
+        if (hostId) {
+          this.ctx.waitUntil(this.resyncFeishuConnections(ws, hostId));
+        }
       }
 
       // Response from host -> route to target browser client or serverPending
@@ -296,6 +300,56 @@ export class HostRelayDO extends DurableObject<Env> {
       } catch {
         // ignore
       }
+    }
+  }
+
+  private async resyncFeishuConnections(ws: WebSocket, hostId: string): Promise<void> {
+    try {
+      const rows = await this.env.DB.prepare(
+        "SELECT id, root_id, scope, harness, model, config_json FROM entry_connections WHERE host_id = ? AND kind = 'feishu' AND enabled = 1",
+      )
+        .bind(hostId)
+        .all<{
+          id: string;
+          root_id: string | null;
+          scope: string | null;
+          harness: string | null;
+          model: string | null;
+          config_json: string | null;
+        }>();
+      for (const row of rows.results) {
+        const cfg = (row.config_json ? safeParseJSON(row.config_json) : null) as {
+          app_id?: string;
+          app_secret?: string;
+          channel_mode?: string;
+          allowed_chats?: string;
+          living_doc_token?: string;
+        } | null;
+        if (!cfg || cfg.channel_mode === "webhook" || !cfg.app_id || !cfg.app_secret) {
+          continue;
+        }
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: `srv_sync_${row.id}`,
+            method: "entry.feishu_ws_sync",
+            params: {
+              connection_id: row.id,
+              enabled: true,
+              app_id: cfg.app_id,
+              app_secret: cfg.app_secret,
+              root_id: row.root_id || "",
+              scope: row.scope || "",
+              harness: row.harness || "",
+              model: row.model || "",
+              allowed_chats: cfg.allowed_chats || "",
+              living_doc_token: cfg.living_doc_token || "",
+            },
+          }),
+        );
+      }
+    } catch {
+      // Never fail host.hello on resync lookup error
     }
   }
 }

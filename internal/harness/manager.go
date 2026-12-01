@@ -43,8 +43,10 @@ type Manager struct {
 	broker   *ApprovalBroker
 	adapters map[string]Adapter
 
-	mu   sync.RWMutex
-	runs map[string]*ActiveRun
+	mu      sync.RWMutex
+	runs    map[string]*ActiveRun
+	runSubs map[string]map[int]func(LiveEvent)
+	subSeq  int
 }
 
 // NewManager registers all Tier-1 and Tier-2 adapters and initializes the ApprovalBroker.
@@ -54,6 +56,7 @@ func NewManager(host HostAccessor) *Manager {
 		broker:   NewApprovalBroker(),
 		adapters: make(map[string]Adapter),
 		runs:     make(map[string]*ActiveRun),
+		runSubs:  make(map[string]map[int]func(LiveEvent)),
 	}
 	for _, a := range []Adapter{
 		NewAntigravityAdapter(),
@@ -85,6 +88,65 @@ func (m *Manager) Close() {
 // Broker returns the HITL approval broker.
 func (m *Manager) Broker() *ApprovalBroker {
 	return m.broker
+}
+
+// HostInfo returns the host metadata snapshot (CPU, RAM, GPUs, Roots, Scopes).
+func (m *Manager) HostInfo() protocol.HostInfo {
+	return m.host.HostInfo()
+}
+
+// Catalogs returns discovered per-harness models, permissions, and CLI slash actions.
+func (m *Manager) Catalogs() []HarnessCatalog {
+	return BuildCatalogs(m.host.Scopes())
+}
+
+// SubscribeRun attaches a live event listener for a specific runID, replays prior non-user events, and returns an unsubscribe closure.
+func (m *Manager) SubscribeRun(runID string, fn func(LiveEvent)) func() {
+	m.mu.Lock()
+	m.subSeq++
+	id := m.subSeq
+	if m.runSubs[runID] == nil {
+		m.runSubs[runID] = make(map[int]func(LiveEvent))
+	}
+	m.runSubs[runID][id] = fn
+	var snapshot []LiveEvent
+	if r, ok := m.runs[runID]; ok {
+		for _, tev := range r.Events {
+			if tev.Kind == "user" {
+				continue
+			}
+			snapshot = append(snapshot, LiveEvent{
+				RunID:     r.RunID,
+				Harness:   r.Harness,
+				Scope:     r.Scope,
+				SessionID: r.SessionID,
+				Event:     tev,
+			})
+		}
+		if r.Status == "completed" || r.Status == "cancelled" || r.Status == "error" {
+			snapshot = append(snapshot, LiveEvent{
+				RunID:     r.RunID,
+				Harness:   r.Harness,
+				Scope:     r.Scope,
+				SessionID: r.SessionID,
+				Status:    r.Status,
+			})
+		}
+	}
+	m.mu.Unlock()
+	for _, ev := range snapshot {
+		fn(ev)
+	}
+	return func() {
+		m.mu.Lock()
+		if subs := m.runSubs[runID]; subs != nil {
+			delete(subs, id)
+			if len(subs) == 0 {
+				delete(m.runSubs, runID)
+			}
+		}
+		m.mu.Unlock()
+	}
 }
 
 // ListSessions discovers sessions across one or all harnesses.
@@ -223,7 +285,17 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 				r.Events = append(r.Events, ev.Event)
 			}
 		}
+		var subs []func(LiveEvent)
+		if subMap := m.runSubs[req.RunID]; len(subMap) > 0 {
+			subs = make([]func(LiveEvent), 0, len(subMap))
+			for _, fn := range subMap {
+				subs = append(subs, fn)
+			}
+		}
 		m.mu.Unlock()
+		for _, fn := range subs {
+			fn(ev)
+		}
 		m.host.Emit("harness.event", ev)
 	}
 

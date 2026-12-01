@@ -40,10 +40,10 @@ func startShell(
 	if scopeName == "windows" && scopes.HostOS == "linux" {
 		winCwd := scopes.TranslateForScope(hostCwd, "windows")
 		if winCwd != "" && !strings.HasPrefix(winCwd, `\\`) {
-			cmd = exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoExit", "-Command",
+			cmd = exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NoExit", "-Command",
 				"Set-Location -LiteralPath '"+strings.ReplaceAll(winCwd, "'", "''")+"'")
 		} else {
-			cmd = exec.CommandContext(ctx, "powershell.exe", "-NoLogo")
+			cmd = exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile")
 		}
 	} else {
 		shell := os.Getenv("SHELL")

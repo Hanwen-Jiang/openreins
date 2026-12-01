@@ -42,7 +42,7 @@ func startShell(
 			cmd = exec.CommandContext(ctx, "wsl.exe", "-e", "/bin/bash", "-li")
 		}
 	} else {
-		cmd = exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoExit")
+		cmd = exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NoExit")
 		if hostCwd != "" {
 			cmd.Dir = hostCwd
 		}

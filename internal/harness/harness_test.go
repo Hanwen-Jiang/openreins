@@ -285,11 +285,14 @@ func TestBuildCatalogsAndAttachmentStaging(t *testing.T) {
 	if len(cats) < 4 {
 		t.Fatalf("expected catalogs for core harnesses, got %d", len(cats))
 	}
-	if got := ResolveAntigravityModelID("orchestrator:gemini-4-carbon", "high"); got != "gemini-4-carbon-high" {
+	if got := ResolveAntigravityModelID("orchestrator:gemini-4-hydrogen", "high"); got != "gemini-4-hydrogen-high" {
 		t.Fatalf("ResolveAntigravityModelID orchestrator failed: got %q", got)
 	}
-	if got := ResolveAntigravityModelID("gemini-4-hydrogen", "xhigh"); got != "gemini-4-hydrogen-tiered-xhigh" {
-		t.Fatalf("ResolveAntigravityModelID hydrogen failed: got %q", got)
+	if got := ResolveAntigravityModelID("gemini-4-hydrogen-tiered", "xhigh"); got != "gemini-4-hydrogen-tiered-xhigh" {
+		t.Fatalf("ResolveAntigravityModelID hydrogen tiered failed: got %q", got)
+	}
+	if got := ResolveAntigravityModelID("flash", ""); got != "gemini-3.8-flash-tiered" {
+		t.Fatalf("ResolveAntigravityModelID flash failed: got %q", got)
 	}
 
 	staged := stageRunAttachments("run_test1", "wsl", sc, []PromptAttachment{

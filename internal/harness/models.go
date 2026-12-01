@@ -1,10 +1,13 @@
 package harness
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Hanwen-Jiang/openreins/internal/scope"
 )
@@ -47,8 +50,254 @@ type HarnessCatalog struct {
 	LockedScope       string             `json:"locked_scope,omitempty"`
 }
 
+var (
+	agModelsCacheMu   sync.RWMutex
+	agModelsCacheAt   time.Time
+	agModelsCacheList []string
+)
+
+var defaultAntigravityAvailable = []string{
+	"gemini-4-hydrogen-low",
+	"gemini-4-hydrogen-medium",
+	"gemini-4-hydrogen-high",
+	"gemini-4-hydrogen-xhigh",
+	"gemini-4-hydrogen-tiered-high",
+	"gemini-4-hydrogen-tiered-xhigh",
+	"claude-opus-5-5-low",
+	"claude-opus-5-5-medium",
+	"claude-opus-5-5-high",
+	"claude-sonnet-5-5-low",
+	"claude-sonnet-5-5-medium",
+	"claude-sonnet-5-5-high",
+	"gemini-3.8-flash-tiered",
+	"gemini-3.5-flash-lite",
+}
+
+func probeAntigravityAvailableModels(scopes *scope.Manager) []string {
+	agModelsCacheMu.RLock()
+	if len(agModelsCacheList) > 0 && time.Since(agModelsCacheAt) < 2*time.Minute {
+		out := make([]string, len(agModelsCacheList))
+		copy(out, agModelsCacheList)
+		agModelsCacheMu.RUnlock()
+		return out
+	}
+	agModelsCacheMu.RUnlock()
+
+	home := ""
+	if scopes != nil {
+		home = scopes.WSLHome
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	dm, err := discoverAGDaemon(home)
+	if err != nil {
+		return defaultAntigravityAvailable
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	callErr := dm.call(ctx, "CreateConversation", map[string]any{"title": "model_probe", "model": "__probe__"}, nil)
+	if callErr == nil {
+		return defaultAntigravityAvailable
+	}
+	parsed := parseAvailableModelsFromErr(callErr.Error())
+	if len(parsed) == 0 {
+		return defaultAntigravityAvailable
+	}
+
+	agModelsCacheMu.Lock()
+	agModelsCacheList = parsed
+	agModelsCacheAt = time.Now()
+	agModelsCacheMu.Unlock()
+	return parsed
+}
+
+func parseAvailableModelsFromErr(msg string) []string {
+	const marker = "available models:"
+	idx := strings.Index(strings.ToLower(msg), marker)
+	if idx < 0 {
+		return nil
+	}
+	rest := msg[idx+len(marker):]
+	for _, stop := range []string{"(error ID:", `")`, `"}`, "\n"} {
+		if j := strings.Index(rest, stop); j >= 0 {
+			rest = rest[:j]
+		}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(rest, ",") {
+		id := strings.TrimSpace(strings.Trim(part, `"' `))
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string) {
+	if len(avail) == 0 {
+		avail = defaultAntigravityAvailable
+	}
+	availSet := make(map[string]bool, len(avail))
+	for _, id := range avail {
+		availSet[id] = true
+	}
+
+	// Group available exact IDs into clean base families + effort levels
+	type familyMeta struct {
+		base    string
+		label   string
+		badge   string
+		efforts []string
+		defEff  string
+	}
+	order := []string{
+		"gemini-4-hydrogen",
+		"gemini-4-hydrogen-tiered",
+		"claude-opus-5-5",
+		"claude-sonnet-5-5",
+		"gemini-3.8-flash-tiered",
+		"gemini-3.5-flash-lite",
+	}
+	prettyNames := map[string]string{
+		"gemini-4-hydrogen":        "Gemini 4 Hydrogen",
+		"gemini-4-hydrogen-tiered": "Gemini 4 Hydrogen Tiered",
+		"gemini-4-neon":            "Gemini 4 Neon",
+		"gemini-4-carbon":          "Gemini 4 Carbon",
+		"claude-opus-5-5":          "Claude Opus 5.5",
+		"claude-sonnet-5-5":        "Claude Sonnet 5.5",
+		"gemini-3.8-flash-tiered":  "Gemini 3.8 Flash Tiered",
+		"gemini-3.5-flash-lite":    "Gemini 3.5 Flash Lite",
+	}
+
+	families := map[string]*familyMeta{}
+	var dynamicKeys []string
+	for _, exact := range avail {
+		base := exact
+		eff := ""
+		for _, candEff := range []string{"-xhigh", "-high", "-medium", "-low"} {
+			if strings.HasSuffix(exact, candEff) {
+				base = strings.TrimSuffix(exact, candEff)
+				eff = strings.TrimPrefix(candEff, "-")
+				break
+			}
+		}
+		fm, ok := families[base]
+		if !ok {
+			lbl := prettyNames[base]
+			if lbl == "" {
+				lbl = base
+			}
+			badge := ""
+			if strings.HasPrefix(base, "gemini-4-") || strings.Contains(base, "-5-5") {
+				badge = "New"
+			}
+			fm = &familyMeta{base: base, label: lbl, badge: badge}
+			families[base] = fm
+			dynamicKeys = append(dynamicKeys, base)
+		}
+		if eff != "" {
+			fm.efforts = append(fm.efforts, eff)
+		}
+	}
+
+	effortOrder := map[string]int{"low": 1, "medium": 2, "high": 3, "xhigh": 4}
+	var models []ModelOption
+	used := map[string]bool{}
+	appendFamily := func(base string) {
+		fm, ok := families[base]
+		if !ok || used[base] {
+			return
+		}
+		used[base] = true
+		// Sort efforts low -> medium -> high -> xhigh
+		sortedEff := make([]string, len(fm.efforts))
+		copy(sortedEff, fm.efforts)
+		for i := 0; i < len(sortedEff); i++ {
+			for j := i + 1; j < len(sortedEff); j++ {
+				if effortOrder[sortedEff[j]] < effortOrder[sortedEff[i]] {
+					sortedEff[i], sortedEff[j] = sortedEff[j], sortedEff[i]
+				}
+			}
+		}
+		defEff := ""
+		if len(sortedEff) > 0 {
+			defEff = sortedEff[0]
+			for _, preferred := range []string{"high", "medium", "low"} {
+				for _, e := range sortedEff {
+					if e == preferred {
+						defEff = e
+						break
+					}
+				}
+				if defEff == preferred {
+					break
+				}
+			}
+		}
+		models = append(models, ModelOption{
+			ID:            fm.base,
+			Label:         fm.label,
+			Badge:         fm.badge,
+			DefaultEffort: defEff,
+			Efforts:       sortedEff,
+		})
+	}
+
+	for _, b := range order {
+		appendFamily(b)
+	}
+	for _, b := range dynamicKeys {
+		appendFamily(b)
+	}
+
+	// Build Orchestrator group using only actually available models
+	var submodels []ModelOption
+	for _, m := range models {
+		if len(m.Efforts) > 0 {
+			submodels = append(submodels, ModelOption{
+				ID:            "orchestrator:" + m.ID,
+				Label:         m.Label,
+				DefaultEffort: m.DefaultEffort,
+				Efforts:       m.Efforts,
+			})
+		}
+		if len(submodels) >= 3 {
+			break
+		}
+	}
+	if len(submodels) > 0 {
+		models = append([]ModelOption{{
+			ID:            "orchestrator",
+			Label:         "Orchestrator",
+			Badge:         "New",
+			DefaultEffort: submodels[0].DefaultEffort,
+			Submodels:     submodels,
+		}}, models...)
+	}
+
+	defModel := "gemini-4-hydrogen"
+	defEffort := "high"
+	if _, ok := families["gemini-4-hydrogen"]; !ok && len(models) > 0 {
+		if len(models[0].Submodels) > 0 {
+			defModel = models[0].Submodels[0].ID
+			defEffort = models[0].Submodels[0].DefaultEffort
+		} else {
+			defModel = models[0].ID
+			defEffort = models[0].DefaultEffort
+		}
+	}
+	_ = availSet
+	return models, defModel, defEffort
+}
+
 // BuildCatalogs returns tailored model, effort, permission, and action catalogs for every harness.
 func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
+	agModels, agDefModel, agDefEffort := buildAntigravityModelCatalog(probeAntigravityAvailableModels(scopes))
+
 	codexModels := loadCodexModelsCatalog(scopes)
 	defaultCodex := ""
 	defaultCodexEffort := "high"
@@ -66,27 +315,10 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 
 	return []HarnessCatalog{
 		{
-			Harness: "antigravity",
-			Models: []ModelOption{
-				{ID: "gemini-4-neon", Label: "Gemini 4 Neon", Badge: "New", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high", "xhigh"}},
-				{ID: "gemini-4-carbon", Label: "Gemini 4 Carbon", Badge: "New", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
-				{ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen", Badge: "New", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high", "xhigh"}},
-				{
-					ID:            "orchestrator",
-					Label:         "Orchestrator",
-					Badge:         "New",
-					DefaultEffort: "high",
-					Submodels: []ModelOption{
-						{ID: "orchestrator:gemini-4-neon", Label: "Gemini 4 Neon", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
-						{ID: "orchestrator:gemini-4-carbon", Label: "Gemini 4 Carbon", DefaultEffort: "high", Efforts: []string{"low", "medium", "high"}},
-						{ID: "orchestrator:claude-opus-5-5", Label: "Claude Opus 5.5", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
-					},
-				},
-				{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Badge: "New", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
-				{ID: "claude-sonnet-5-5", Label: "Claude Sonnet 5.5", Badge: "New", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
-			},
-			DefaultModel:  "orchestrator:gemini-4-carbon",
-			DefaultEffort: "high",
+			Harness:       "antigravity",
+			Models:        agModels,
+			DefaultModel:  agDefModel,
+			DefaultEffort: agDefEffort,
 			Permissions: []PermissionOption{
 				{ID: "request_review", Label: "Request Review", Description: "Every command requires approval.", Icon: "eye"},
 				{ID: "default", Label: "Default", Description: "Ask before sensitive operations.", Icon: "lock"},
@@ -309,35 +541,43 @@ func loadCodexModelsCatalog(scopes *scope.Manager) []ModelOption {
 	}
 }
 
-// ResolveAntigravityModelID maps UI model + effort selection (e.g. orchestrator:gemini-4-carbon + high)
-// to Antigravity LanguageServer model IDs (e.g. gemini-4-carbon-high, gemini-4-hydrogen-tiered-high).
+// ResolveAntigravityModelID maps UI model + effort selection (e.g. gemini-4-hydrogen + high)
+// to Antigravity LanguageServer model IDs (e.g. gemini-4-hydrogen-high).
 func ResolveAntigravityModelID(model, effort string) string {
 	m := strings.TrimSpace(model)
 	eff := strings.ToLower(strings.TrimSpace(effort))
-	if m == "" {
-		m = "gemini-4-carbon"
-	}
 	if strings.HasPrefix(m, "orchestrator:") {
 		m = strings.TrimPrefix(m, "orchestrator:")
 	} else if m == "orchestrator" {
-		m = "gemini-4-carbon"
+		m = "gemini-4-hydrogen"
 	}
-	if m == "pro" || m == "flash" || m == "flash_lite" {
-		return m
+	switch m {
+	case "", "pro":
+		m = "gemini-4-hydrogen"
+	case "flash":
+		return "gemini-3.8-flash-tiered"
+	case "flash_lite":
+		return "gemini-3.5-flash-lite"
 	}
-	// If already ends with an effort suffix, return as-is
-	for _, sfx := range []string{"-low", "-medium", "-high", "-xhigh"} {
-		if strings.HasSuffix(m, sfx) {
+	// Exact single-variant IDs or already effort-suffixed IDs pass through untouched
+	for _, sfx := range []string{"-low", "-medium", "-high", "-xhigh", "-tiered", "-lite"} {
+		if strings.HasSuffix(m, sfx) && m != "gemini-4-hydrogen-tiered" {
 			return m
 		}
 	}
 	if eff == "" {
 		eff = "high"
 	}
-	if m == "gemini-4-hydrogen" {
-		return "gemini-4-hydrogen-tiered-" + eff
+	if m == "gemini-4-hydrogen-tiered" {
+		if eff != "high" && eff != "xhigh" {
+			eff = "high"
+		}
+		return m + "-" + eff
 	}
 	if strings.HasPrefix(m, "gemini-4-") || strings.HasPrefix(m, "claude-") {
+		if eff == "xhigh" && !strings.HasPrefix(m, "gemini-4-hydrogen") {
+			eff = "high"
+		}
 		return m + "-" + eff
 	}
 	return m

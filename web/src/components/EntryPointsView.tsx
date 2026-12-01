@@ -86,6 +86,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
   const [configDraft, setConfigDraft] = useState<Record<string, unknown>>({});
 
   const [oneTimeSecret, setOneTimeSecret] = useState<string>("");
+  const [createdNote, setCreatedNote] = useState<string>("");
   const [inspectEntry, setInspectEntry] = useState<EntryConnection | null>(null);
   const [triggers, setTriggers] = useState<any[]>([]);
   const [deliveries, setDeliveries] = useState<any[]>([]);
@@ -145,7 +146,14 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
         }),
       });
       setName("");
-      setOneTimeSecret(res.secret);
+      if (selectedKind === "webhook") {
+        setOneTimeSecret(res.secret);
+        setCreatedNote("");
+      } else if (selectedKind === "feishu") {
+        setCreatedNote("Feishu connection created (Disabled). Click Disabled -> Enabled in the table below to start the host WebSocket.");
+      } else {
+        setCreatedNote("Connection created (Disabled). Enable it below when ready.");
+      }
       await loadAll();
     } catch (ex: any) {
       setErr(ex.message || "Failed to create entry");
@@ -209,6 +217,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
         </div>
 
         {err && <div className="chip err">{err}</div>}
+        {createdNote && <div className="chip rw">{createdNote}</div>}
 
         {/* Create Connection from Schema */}
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -384,7 +393,9 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
                       {c.harness || "antigravity"} · [{c.scope || "wsl"}]
                     </td>
                     <td className="mono" style={{ fontSize: 11, color: "var(--muted)", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {c.webhook_url}
+                      {c.kind === "feishu" && c.config?.channel_mode !== "webhook"
+                        ? "WebSocket Outbound (no webhook needed)"
+                        : c.webhook_url}
                     </td>
                     <td>
                       <button
@@ -400,9 +411,11 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
                         <button className="btn icon-only" title="Inspect & Simulate" onClick={() => openInspector(c)}>
                           <Eye size={13} />
                         </button>
-                        <button className="btn icon-only" title="Rotate secret" onClick={() => rotateSecret(c.id)}>
-                          <KeyRound size={13} />
-                        </button>
+                        {c.kind !== "feishu" && (
+                          <button className="btn icon-only" title="Rotate Webhook Bearer Secret" onClick={() => rotateSecret(c.id)}>
+                            <KeyRound size={13} />
+                          </button>
+                        )}
                         <button className="btn danger icon-only" title="Delete" onClick={() => deleteEntry(c.id)}>
                           <Trash2 size={13} />
                         </button>

@@ -1,0 +1,31 @@
+# Build & binary outputs
+/bin/
+*.exe
+*.out
+coverage.out
+
+# Node / Cloudflare build artifacts (must live in native ext4 build cache on WSL)
+node_modules/
+**/node_modules/
+.wrangler/
+.cloudflare/
+hub-cloudflare/public/
+hub-cloudflare/.dev.vars
+hub-cloudflare/worker-configuration.d.ts
+web/dist/
+
+# Secrets & local runtime state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+host.json
+hub-state.json
+feishu_sessions.json
+entry_state.json
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+*.swp

@@ -228,8 +228,8 @@ func (c *codexAdapter) StartRun(
 		return "", nil, fmt.Errorf("codex binary not found in scope %q", scopeName)
 	}
 
-	// Prefer codex app-server on POSIX for full-duplex HITL approval & interrupt; fallback to codex exec --json
-	if scopeName != "windows" && req.PermissionMode != "auto" && req.PermissionMode != "workspace-write" {
+	// Prefer codex app-server on POSIX for full-duplex HITL approval, requestUserInput & interrupt; fallback to codex exec --json
+	if scopeName != "windows" && req.PermissionMode != "auto" {
 		if sid, cancel, err := c.startAppServerRun(ctx, scopes, scopeName, bin, hostCwd, readOnly, req, broker, emit); err == nil {
 			return sid, cancel, nil
 		}
@@ -457,6 +457,63 @@ func (c *codexAdapter) startAppServerRun(
 					"jsonrpc": "2.0",
 					"id":      reqID,
 					"result":  map[string]any{"decision": decision},
+				})
+			case "item/tool/requestUserInput":
+				reqID := msg["id"]
+				ab, _ := json.Marshal(params)
+				qs, _ := ParseToolQuestions("item/tool/requestUserInput", string(ab))
+				approved := false
+				note := ""
+				var answers map[string]string
+				if broker != nil && len(qs) > 0 {
+					prompt := ApprovalPrompt{
+						ApprovalID: "apr_" + randHex(6),
+						Kind:       "question",
+						RunID:      req.RunID,
+						Harness:    "codex",
+						SessionID:  threadID,
+						ToolName:   "request_user_input",
+						ToolArgs:   truncateStr(string(ab), 2000),
+						Questions:  qs,
+						CreatedAt:  time.Now().Unix(),
+					}
+					approved, note, answers, _ = broker.RequestDecision(runCtx, prompt, func(p ApprovalPrompt) {
+						emit(LiveEvent{
+							RunID: req.RunID, Harness: "codex", Scope: scopeName, SessionID: threadID, Status: "waiting_approval",
+							Event: TranscriptEvent{Index: idx, Kind: "question_request", ToolName: p.ToolName, ToolArgs: p.ToolArgs, Questions: p.Questions, ApprovalID: p.ApprovalID, Timestamp: p.CreatedAt},
+						})
+						idx++
+					})
+					ap := approved
+					emit(LiveEvent{
+						RunID: req.RunID, Harness: "codex", Scope: scopeName, SessionID: threadID, Status: "running",
+						Event: TranscriptEvent{Index: idx, Kind: "approval_resolved", ToolName: "request_user_input", ApprovalID: prompt.ApprovalID, Approved: &ap, Content: note, Timestamp: time.Now().Unix()},
+					})
+					idx++
+				}
+				ansObj := map[string]any{}
+				for i, q := range qs {
+					qid := firstNonEmpty(q.ID, fmt.Sprintf("%d", i))
+					val := strings.TrimSpace(answers[fmt.Sprintf("%d", i)])
+					if val == "" {
+						val = strings.TrimSpace(note)
+					}
+					if !approved || val == "" {
+						ansObj[qid] = map[string]any{"answers": []string{}}
+					} else if q.MultiSelect && strings.Contains(val, ", ") {
+						parts := strings.Split(val, ", ")
+						for pi := range parts {
+							parts[pi] = strings.TrimSpace(parts[pi])
+						}
+						ansObj[qid] = map[string]any{"answers": parts}
+					} else {
+						ansObj[qid] = map[string]any{"answers": []string{val}}
+					}
+				}
+				_ = sendJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      reqID,
+					"result":  map[string]any{"answers": ansObj},
 				})
 			case "turn/completed":
 				emit(LiveEvent{RunID: req.RunID, Harness: "codex", Scope: scopeName, SessionID: threadID, Status: "completed"})

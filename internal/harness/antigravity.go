@@ -432,13 +432,17 @@ func (a *antigravityAdapter) GetTranscript(ctx context.Context, scopes *scope.Ma
 						rawArgs = m["arguments"]
 					}
 					toolArgs := formatAGToolArgs(rawArgs)
+					maxArgLen := 900
+					if toolName == "ask_question" {
+						maxArgLen = 2400
+					}
 					events = append(events, TranscriptEvent{
 						Index:      idx,
 						Kind:       "tool_call",
 						ToolName:   toolName,
 						ToolID:     strVal(m["id"]),
 						ToolStatus: "success",
-						ToolArgs:   truncateStr(toolArgs, 900),
+						ToolArgs:   truncateStr(toolArgs, maxArgLen),
 						Timestamp:  ts,
 					})
 					idx++
@@ -533,7 +537,11 @@ func (a *antigravityAdapter) StartRun(
 
 	go func() {
 		defer cancel()
+		var stateMu sync.Mutex
 		sentCount := baselineIdx
+		resumingAnswer := false
+		handledAskSteps := make(map[int]string)
+
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
 		deadline := time.Now().Add(30 * time.Minute)
@@ -544,10 +552,24 @@ func (a *antigravityAdapter) StartRun(
 				return
 			case <-ticker.C:
 				evs, _ := a.GetTranscript(runCtx, scopes, scopes.DefaultScope(), convID)
+				stateMu.Lock()
 				for i := sentCount; i < len(evs); i++ {
 					emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "running", Event: evs[i]})
 				}
 				sentCount = len(evs)
+				curBaseline := baselineIdx
+				isResuming := resumingAnswer
+				stateMu.Unlock()
+
+				askStep, qs, rawArgs, askPending := inspectAGPendingQuestion(home, convID)
+				if !askPending && broker != nil {
+					stateMu.Lock()
+					for sIdx, aid := range handledAskSteps {
+						broker.ResolveWithAnswers(aid, true, "Answered in Antigravity IDE", nil)
+						delete(handledAskSteps, sIdx)
+					}
+					stateMu.Unlock()
+				}
 
 				var stOut struct {
 					State struct {
@@ -555,7 +577,131 @@ func (a *antigravityAdapter) StartRun(
 					} `json:"state"`
 				}
 				if dm.call(runCtx, "GetConversation", map[string]any{"conversationId": convID}, &stOut) == nil {
-					if stOut.State.RunState == "RUN_STATE_IDLE" && sentCount > baselineIdx {
+					runState := stOut.State.RunState
+					if askPending && runState == "RUN_STATE_RUNNING" && broker != nil {
+						stateMu.Lock()
+						_, already := handledAskSteps[askStep]
+						if !already {
+							aid := "apr_" + randHex(6)
+							handledAskSteps[askStep] = aid
+							stateMu.Unlock()
+							go func(step int, qItems []QuestionItem, argsStr, aprID string) {
+								promptObj := ApprovalPrompt{
+									ApprovalID: aprID,
+									Kind:       "question",
+									RunID:      req.RunID,
+									Harness:    "antigravity",
+									SessionID:  convID,
+									ToolName:   "ask_question",
+									ToolArgs:   truncateStr(argsStr, 2400),
+									Questions:  qItems,
+									CreatedAt:  time.Now().Unix(),
+								}
+								approved, note, answers, qerr := broker.RequestDecision(runCtx, promptObj, func(p ApprovalPrompt) {
+									stateMu.Lock()
+									evIdx := sentCount
+									sentCount++
+									stateMu.Unlock()
+									emit(LiveEvent{
+										RunID:     req.RunID,
+										Harness:   "antigravity",
+										Scope:     scopes.DefaultScope(),
+										SessionID: convID,
+										Status:    "waiting_approval",
+										Event: TranscriptEvent{
+											Index:      evIdx,
+											Kind:       "question_request",
+											ToolName:   "ask_question",
+											ToolArgs:   p.ToolArgs,
+											Questions:  p.Questions,
+											ApprovalID: p.ApprovalID,
+											Timestamp:  p.CreatedAt,
+										},
+									})
+								})
+								if qerr != nil {
+									return
+								}
+								curStep, _, _, still := inspectAGPendingQuestion(home, convID)
+								if !still || curStep != step {
+									return
+								}
+								ap := approved
+								stateMu.Lock()
+								evIdx := sentCount
+								sentCount++
+								resumingAnswer = true
+								stateMu.Unlock()
+								defer func() {
+									stateMu.Lock()
+									resumingAnswer = false
+									stateMu.Unlock()
+								}()
+
+								emit(LiveEvent{
+									RunID:     req.RunID,
+									Harness:   "antigravity",
+									Scope:     scopes.DefaultScope(),
+									SessionID: convID,
+									Status:    "running",
+									Event: TranscriptEvent{
+										Index:      evIdx,
+										Kind:       "approval_resolved",
+										ToolName:   "ask_question",
+										ApprovalID: aprID,
+										Approved:   &ap,
+										Content:    note,
+										Timestamp:  time.Now().Unix(),
+									},
+								})
+
+								cctx, ccancel := context.WithTimeout(runCtx, 5*time.Second)
+								_ = dm.call(cctx, "CancelConversation", map[string]any{"conversationId": convID}, nil)
+								ccancel()
+								for w := 0; w < 20; w++ {
+									var chk struct {
+										State struct {
+											RunState string `json:"runState"`
+										} `json:"state"`
+									}
+									if dm.call(runCtx, "GetConversation", map[string]any{"conversationId": convID}, &chk) == nil && chk.State.RunState != "RUN_STATE_RUNNING" {
+										break
+									}
+									time.Sleep(200 * time.Millisecond)
+								}
+								curEvs, _ := a.GetTranscript(runCtx, scopes, scopes.DefaultScope(), convID)
+								stateMu.Lock()
+								baselineIdx = len(curEvs)
+								sentCount = len(curEvs)
+								stateMu.Unlock()
+
+								replyMsg := FormatQuestionAnswersForAgent(qItems, answers, note, approved)
+								if agentapi := findFirstExisting(
+									filepath.Join(home, ".gemini", "antigravity", "bin", "agentapi"),
+									filepath.Join(home, ".local", "bin", "agentapi"),
+								); agentapi != "" {
+									cmd := exec.CommandContext(runCtx, agentapi, "send-message", convID, replyMsg)
+									cmd.Stdin = strings.NewReader("")
+									cmd.Env = cleanAGClientEnv(os.Environ(), dm)
+									if out, cerr := cmd.CombinedOutput(); cerr != nil {
+										emit(LiveEvent{
+											RunID:     req.RunID,
+											Harness:   "antigravity",
+											Scope:     scopes.DefaultScope(),
+											SessionID: convID,
+											Status:    "running",
+											Event:     TranscriptEvent{Kind: "error", Content: fmt.Sprintf("resume ask_question: %v: %s", cerr, strings.TrimSpace(string(out))), Timestamp: time.Now().Unix()},
+										})
+									}
+								}
+								time.Sleep(1500 * time.Millisecond)
+							}(askStep, qs, rawArgs, aid)
+						} else {
+							stateMu.Unlock()
+						}
+					}
+
+					if runState == "RUN_STATE_IDLE" && sentCount > curBaseline && !isResuming && !askPending {
 						emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "completed"})
 						return
 					}
@@ -819,4 +965,76 @@ func cleanAGClientEnv(base []string, dm agDaemon) []string {
 		"ANTIGRAVITY_CSRF_TOKEN="+dm.csrf,
 	)
 	return out
+}
+
+func inspectAGPendingQuestion(home, convID string) (int, []QuestionItem, string, bool) {
+	resolvedID := resolveAGConversationID(home, convID)
+	if resolvedID == "" {
+		return -1, nil, "", false
+	}
+	logsDir := filepath.Join(home, ".gemini", "antigravity", "brain", filepath.Base(resolvedID), ".system_generated", "logs")
+	raw, err := os.ReadFile(filepath.Join(logsDir, "transcript.jsonl"))
+	if err != nil {
+		return -1, nil, "", false
+	}
+	fullByStep := map[int]map[string]any{}
+	if fullRaw, ferr := os.ReadFile(filepath.Join(logsDir, "transcript_full.jsonl")); ferr == nil {
+		for _, ln := range strings.Split(string(fullRaw), "\n") {
+			if strings.TrimSpace(ln) == "" {
+				continue
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(ln), &obj) == nil {
+				if step, ok := asInt(obj["step_index"]); ok {
+					fullByStep[step] = obj
+				}
+			}
+		}
+	}
+
+	maxStep := -1
+	askStep := -1
+	askArgs := ""
+	for _, ln := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(ln), &obj) != nil {
+			continue
+		}
+		step, _ := asInt(obj["step_index"])
+		if step > maxStep {
+			maxStep = step
+		}
+		if trunc, ok := obj["truncated_fields"].([]any); ok && len(trunc) > 0 {
+			if full, ok := fullByStep[step]; ok {
+				obj = full
+			}
+		}
+		if strVal(obj["type"]) == "PLANNER_RESPONSE" {
+			if tcalls, ok := obj["tool_calls"].([]any); ok {
+				for _, tc := range tcalls {
+					m, ok := tc.(map[string]any)
+					if !ok {
+						continue
+					}
+					if strings.EqualFold(strVal(m["name"]), "ask_question") {
+						rawArgs := m["args"]
+						if rawArgs == nil {
+							rawArgs = m["arguments"]
+						}
+						askStep = step
+						askArgs = formatAGToolArgs(rawArgs)
+					}
+				}
+			}
+		}
+	}
+	if askStep >= 0 && askStep == maxStep && askArgs != "" {
+		if qs, ok := ParseToolQuestions("ask_question", askArgs); ok {
+			return askStep, qs, askArgs, true
+		}
+	}
+	return -1, nil, "", false
 }

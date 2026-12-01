@@ -154,15 +154,29 @@ export interface SessionSummary {
   updated_at: number;
 }
 
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface QuestionItem {
+  id?: string;
+  header?: string;
+  question: string;
+  options?: QuestionOption[];
+  multi_select?: boolean;
+}
+
 export interface TranscriptEvent {
   index: number;
-  kind: "user" | "assistant_text" | "thinking_summary" | "tool_call" | "approval_request" | "approval_resolved" | "status" | "error";
+  kind: "user" | "assistant_text" | "thinking_summary" | "tool_call" | "approval_request" | "question_request" | "approval_resolved" | "status" | "error";
   content?: string;
   tool_name?: string;
   tool_id?: string;
   tool_status?: string;
   tool_args?: string;
   tool_output?: string;
+  questions?: QuestionItem[];
   approval_id?: string;
   approved?: boolean;
   timestamp?: number;

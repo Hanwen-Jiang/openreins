@@ -135,6 +135,9 @@ func TestFeishuRouterAndSessionStore(t *testing.T) {
 	if ps := ParseMessage("/plan summarize @main.go", nil, "antigravity", true); ps == nil || ps.Action != "run" || ps.Instruction != "/plan summarize @main.go" || len(ps.Mentions) != 1 || ps.Mentions[0] != "main.go" {
 		t.Fatalf("unexpected CLI slash passthrough plan: %+v", ps)
 	}
+	if pg := ParseMessage("/grill-me auth architecture", nil, "antigravity", true); pg == nil || pg.Action != "run" || pg.Instruction != "/grill-me auth architecture" {
+		t.Fatalf("unexpected /grill-me passthrough plan: %+v", pg)
+	}
 }
 
 func TestProtobufFrameRoundtrip(t *testing.T) {

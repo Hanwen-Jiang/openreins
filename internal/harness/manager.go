@@ -233,6 +233,9 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 		return nil, fmt.Errorf("prompt or attachment is required")
 	}
 	req.SessionID = m.resolveSessionPrefix(ctx, req.Harness, req.SessionID)
+	if req.Prompt != "" {
+		req.Prompt = expandSlashWorkflowPrompt(req.Prompt)
+	}
 	if req.RunID == "" {
 		req.RunID = "run_" + randHex(6)
 	}
@@ -543,14 +546,15 @@ func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawM
 
 	case "harness.approve":
 		var p struct {
-			ApprovalID string `json:"approval_id"`
-			Approved   bool   `json:"approved"`
-			Note       string `json:"note"`
+			ApprovalID string            `json:"approval_id"`
+			Approved   bool              `json:"approved"`
+			Note       string            `json:"note"`
+			Answers    map[string]string `json:"answers,omitempty"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || p.ApprovalID == "" {
 			return nil, protocol.NewRPCError(protocol.CodeInvalidParams, "approval_id is required"), true
 		}
-		_, found := m.broker.Resolve(p.ApprovalID, p.Approved, p.Note)
+		_, found := m.broker.ResolveWithAnswers(p.ApprovalID, p.Approved, p.Note, p.Answers)
 		return map[string]any{"ok": true, "resolved": found}, nil, true
 
 	case "harness.cancel":
@@ -580,4 +584,22 @@ func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawM
 		return map[string]any{"run": run}, nil, true
 	}
 	return nil, nil, false
+}
+
+func expandSlashWorkflowPrompt(prompt string) string {
+	trimmed := strings.TrimSpace(prompt)
+	low := strings.ToLower(trimmed)
+	if low == "/grill-me" || strings.HasPrefix(low, "/grill-me ") || strings.HasPrefix(low, "/grill-me\n") || strings.HasPrefix(low, "/grill-me\t") {
+		rest := strings.TrimSpace(trimmed[len("/grill-me"):])
+		if rest == "" {
+			rest = "the current project or task in this workspace"
+		}
+		return fmt.Sprintf(`/grill-me
+[Interactive Design Interview Mode (/grill-me)]
+Before writing implementation code, interview the user step-by-step to resolve ambiguities, design decisions, and edge cases for: %s
+- Ask 1 to 3 concise, high-impact questions per round.
+- Prefer your structured question tool (ask_question / AskUserQuestion / request_user_input) with concrete options (putting (Recommended) first), or numbered options if no question tool is available.
+- Wait for the user's response after each round until design alignment is complete.`, rest)
+	}
+	return prompt
 }

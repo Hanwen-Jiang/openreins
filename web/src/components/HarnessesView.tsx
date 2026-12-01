@@ -268,9 +268,14 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
     }
   };
 
-  const approveTool = async (approvalId: string, approved: boolean) => {
+  const approveTool = async (
+    approvalId: string,
+    approved: boolean,
+    note?: string,
+    answers?: Record<string, string>
+  ) => {
     if (!rpc) return;
-    await rpc.call("harness.approve", { approval_id: approvalId, approved }).catch(() => {});
+    await rpc.call("harness.approve", { approval_id: approvalId, approved, note, answers }).catch(() => {});
   };
 
   const cancelRun = async (runId: string) => {

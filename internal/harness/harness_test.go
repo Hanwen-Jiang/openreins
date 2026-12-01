@@ -343,3 +343,113 @@ func TestResolveAGConversationIDAndCleanEnv(t *testing.T) {
 		t.Fatalf("missing refreshed LS env vars: %s", joined)
 	}
 }
+
+func TestStructuredQuestionBrokerAndParsers(t *testing.T) {
+	// 1. Antigravity stringified questions JSON
+	agArgs := `{"questions":"[{\"is_multi_select\":false,\"options\":[\"(Recommended) SQLite\",\"Postgres\"],\"question\":\"Which database?\"},{\"is_multi_select\":true,\"options\":[\"Auth\",\"Metrics\",\"Webhooks\"],\"question\":\"Which modules?\"}]"}`
+	qsAG, ok := ParseToolQuestions("ask_question", agArgs)
+	if !ok || len(qsAG) != 2 || qsAG[0].Question != "Which database?" || len(qsAG[0].Options) != 2 || !qsAG[1].MultiSelect {
+		t.Fatalf("ParseToolQuestions AG failed: ok=%v qs=%+v", ok, qsAG)
+	}
+
+	// 2. Claude AskUserQuestion structured options
+	claudeArgs := `{"questions":[{"header":"Format","question":"How to output?","multiSelect":false,"options":[{"label":"Markdown","description":"Rich docs"},{"label":"JSON","description":"Machine readable"}]}]}`
+	qsClaude, ok := ParseToolQuestions("AskUserQuestion", claudeArgs)
+	if !ok || len(qsClaude) != 1 || qsClaude[0].Header != "Format" || qsClaude[0].Options[1].Label != "JSON" {
+		t.Fatalf("ParseToolQuestions Claude failed: ok=%v qs=%+v", ok, qsClaude)
+	}
+
+	// 3. Codex requestUserInput
+	codexArgs := `{"questions":[{"id":"q_lang","header":"Language","question":"Which language?","options":[{"label":"Go","description":"Compiled"}]}]}`
+	qsCodex, ok := ParseToolQuestions("item/tool/requestUserInput", codexArgs)
+	if !ok || len(qsCodex) != 1 || qsCodex[0].ID != "q_lang" {
+		t.Fatalf("ParseToolQuestions Codex failed: ok=%v qs=%+v", ok, qsCodex)
+	}
+
+	// 4. Multi-step wizard + MultiSelect via ApprovalBroker
+	broker := NewApprovalBroker()
+	defer broker.Close()
+	doneCh := make(chan map[string]string, 1)
+	go func() {
+		approved, _, answers, err := broker.RequestDecision(context.Background(), ApprovalPrompt{
+			ApprovalID: "apr_qtest",
+			Kind:       "question",
+			Questions:  qsAG,
+		}, nil)
+		if err != nil || !approved {
+			doneCh <- nil
+			return
+		}
+		doneCh <- answers
+	}()
+
+	var alive bool
+	for i := 0; i < 40; i++ {
+		_, _, _, alive = broker.GetPendingState("apr_qtest")
+		if alive {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !alive {
+		t.Fatal("question prompt was not registered")
+	}
+
+	// Step Q1 single select
+	_, _, _, finished, _, ok := broker.StepQuestionChoice("apr_qtest", 0, 1, "", false)
+	if !ok || finished {
+		t.Fatalf("expected wizard step 1/2 incomplete, ok=%v finished=%v", ok, finished)
+	}
+	// Toggle MultiSelect option 0 and 2 on Q2
+	_, _, multi, finished, _, ok := broker.StepQuestionChoice("apr_qtest", 1, 0, "", false)
+	if !ok || finished || !multi[1][0] {
+		t.Fatalf("expected multi toggle opt 0, ok=%v finished=%v multi=%+v", ok, finished, multi)
+	}
+	_, _, multi, finished, _, ok = broker.StepQuestionChoice("apr_qtest", 1, 2, "", false)
+	if !ok || finished || !multi[1][2] {
+		t.Fatalf("expected multi toggle opt 2")
+	}
+	// Submit MultiSelect Q2 -> completes prompt
+	_, _, _, finished, finalAns, ok := broker.StepQuestionChoice("apr_qtest", 1, 0, "", true)
+	if !ok || !finished || finalAns["0"] != "Postgres" || finalAns["1"] != "Auth, Webhooks" {
+		t.Fatalf("unexpected wizard completion: ok=%v finished=%v ans=%+v", ok, finished, finalAns)
+	}
+	gotAsync := <-doneCh
+	if gotAsync["0"] != "Postgres" || gotAsync["1"] != "Auth, Webhooks" {
+		t.Fatalf("broker returned wrong answers: %+v", gotAsync)
+	}
+
+	// 5. inspectAGPendingQuestion detection & clearing
+	tmpHome := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+	logDir := filepath.Join(tmpHome, ".gemini", "antigravity", "brain", cid, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tPath := filepath.Join(logDir, "transcript.jsonl")
+	askLine := `{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":"[{\"question\":\"Proceed?\",\"options\":[\"Yes\",\"No\"]}]"}}]}` + "\n"
+	if err := os.WriteFile(tPath, []byte(askLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	step, iq, _, pend := inspectAGPendingQuestion(tmpHome, cid)
+	if !pend || step != 5 || len(iq) != 1 || iq[0].Question != "Proceed?" {
+		t.Fatalf("expected pending AG question at step 5, got step=%d pend=%v iq=%+v", step, pend, iq)
+	}
+	// Append answer step -> no longer pending
+	if err := os.WriteFile(tPath, []byte(askLine+`{"step_index":6,"type":"GENERIC","content":"A1: Yes"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, pend = inspectAGPendingQuestion(tmpHome, cid)
+	if pend {
+		t.Fatal("expected AG question to clear after step 6")
+	}
+
+	// 6. BuildClaudeUpdatedQuestionInput
+	var orig map[string]any
+	_ = json.Unmarshal([]byte(claudeArgs), &orig)
+	updated := BuildClaudeUpdatedQuestionInput(orig, map[string]string{"0": "Markdown"}, "")
+	ansMap, _ := updated["answers"].(map[string]any)
+	if ansMap["How to output?"] != "Markdown" {
+		t.Fatalf("unexpected Claude updatedInput answers: %+v", updated)
+	}
+}

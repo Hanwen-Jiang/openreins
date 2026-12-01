@@ -4,6 +4,7 @@ import type { TranscriptEvent } from "../types";
 import { MarkdownContent } from "../lib/markdown";
 import { ApprovalCard, type ApprovalDetail, type ApprovalRisk } from "./ui/approval-card-clean";
 import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
 import { MessageActions } from "./ui/message-actions-clean";
 import { Skeleton } from "./ui/shimmer-loader";
 import { ThinkingLoader } from "./ui/thinking-loader-clean";
@@ -14,7 +15,12 @@ interface Props {
   loading?: boolean;
   isRunning?: boolean;
   showThinking?: boolean;
-  onApprove: (approvalId: string, approved: boolean) => Promise<void> | void;
+  onApprove: (
+    approvalId: string,
+    approved: boolean,
+    note?: string,
+    answers?: Record<string, string>
+  ) => Promise<void> | void;
 }
 
 type MergedTool = TranscriptEvent & {
@@ -63,7 +69,9 @@ export const SessionThread: React.FC<Props> = ({
   const lastSeg = segments[segments.length - 1];
   const hasRunningTool =
     lastSeg?.type === "tool_group" && lastSeg.tools.some((t) => t.tool_status === "running");
-  const waitingApproval = lastSeg?.type === "event" && lastSeg.event.kind === "approval_request";
+  const waitingApproval =
+    lastSeg?.type === "event" &&
+    (lastSeg.event.kind === "approval_request" || lastSeg.event.kind === "question_request");
   const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval;
 
   return (
@@ -103,6 +111,17 @@ export const SessionThread: React.FC<Props> = ({
           return (
             <ThreadApproval
               key={ev.approval_id || `apr_${i}`}
+              event={ev}
+              events={events}
+              onApprove={onApprove}
+            />
+          );
+        }
+
+        if (ev.kind === "question_request") {
+          return (
+            <ThreadQuestion
+              key={ev.approval_id || `q_${i}`}
               event={ev}
               events={events}
               onApprove={onApprove}
@@ -219,6 +238,159 @@ const ThreadApproval: React.FC<{
         await onApprove(event.approval_id, false);
       }}
     />
+  );
+};
+
+const ThreadQuestion: React.FC<{
+  event: TranscriptEvent;
+  events: TranscriptEvent[];
+  onApprove: (
+    approvalId: string,
+    approved: boolean,
+    note?: string,
+    answers?: Record<string, string>
+  ) => Promise<void> | void;
+}> = ({ event, events, onApprove }) => {
+  const resolved = events.find(
+    (e) => e.kind === "approval_resolved" && e.approval_id === event.approval_id
+  );
+  const questions = event.questions || [];
+  const [selected, setSelected] = useState<Record<number, string[]>>({});
+  const [customNote, setCustomNote] = useState("");
+  const [localDone, setLocalDone] = useState<"submitted" | "skipped" | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const doneState = resolved
+    ? resolved.approved === false
+      ? "skipped"
+      : "submitted"
+    : localDone;
+
+  const toggleOption = (qIdx: number, label: string, multi?: boolean) => {
+    if (doneState) return;
+    setSelected((prev) => {
+      const cur = prev[qIdx] || [];
+      if (!multi) {
+        return { ...prev, [qIdx]: [label] };
+      }
+      const next = cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label];
+      return { ...prev, [qIdx]: next };
+    });
+  };
+
+  const handleSubmit = async (approved: boolean) => {
+    if (!event.approval_id || submitting) return;
+    setSubmitting(true);
+    try {
+      const answers: Record<string, string> = {};
+      if (approved) {
+        questions.forEach((q, qi) => {
+          const picked = selected[qi] || [];
+          if (picked.length > 0) {
+            answers[String(qi)] = picked.join(", ");
+          } else if (customNote.trim()) {
+            answers[String(qi)] = customNote.trim();
+          } else if (q.options && q.options.length > 0) {
+            answers[String(qi)] = q.options[0].label;
+          }
+        });
+      }
+      const noteText =
+        customNote.trim() ||
+        Object.values(answers)
+          .filter(Boolean)
+          .join(" · ");
+      setLocalDone(approved ? "submitted" : "skipped");
+      await onApprove(event.approval_id, approved, noteText || undefined, approved ? answers : undefined);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      style={{
+        border: "1px solid var(--border)",
+        borderRadius: 12,
+        background: "var(--surface)",
+        padding: "14px 16px",
+        display: "flex",
+        flexDirection: "column",
+        gap: 12,
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Badge tone={doneState === "submitted" ? "success" : doneState === "skipped" ? "neutral" : "warning"}>
+            {doneState === "submitted" ? "Answered" : doneState === "skipped" ? "Skipped" : "Clarifying Question"}
+          </Badge>
+          <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
+            {event.tool_name || "HILOOP Question"} · {questions.length} {questions.length === 1 ? "item" : "items"}
+          </span>
+        </div>
+      </div>
+
+      {questions.map((q, qi) => {
+        const picked = selected[qi] || [];
+        return (
+          <div key={qi} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text)" }}>
+              {questions.length > 1 ? `${qi + 1}. ` : ""}
+              {q.header ? `${q.header}: ` : ""}
+              {q.question}
+            </div>
+            {q.options && q.options.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {q.options.map((opt, oi) => {
+                  const active = picked.includes(opt.label);
+                  return (
+                    <Button
+                      key={oi}
+                      size="sm"
+                      variant={active ? "primary" : "secondary"}
+                      disabled={Boolean(doneState)}
+                      onClick={() => toggleOption(qi, opt.label, q.multi_select)}
+                      title={opt.description || opt.label}
+                    >
+                      {opt.label}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {doneState && resolved?.content ? (
+        <div style={{ fontSize: 12.5, color: "var(--muted)", whiteSpace: "pre-wrap" }}>{resolved.content}</div>
+      ) : !doneState ? (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <input
+            type="text"
+            value={customNote}
+            onChange={(e) => setCustomNote(e.target.value)}
+            placeholder="Optional custom answer or clarification…"
+            style={{
+              flex: "1 1 220px",
+              height: 32,
+              padding: "0 10px",
+              borderRadius: 8,
+              border: "1px solid var(--border)",
+              background: "var(--canvas, var(--page))",
+              color: "var(--text)",
+              fontSize: 12.5,
+            }}
+          />
+          <Button size="sm" variant="primary" loading={submitting} onClick={() => handleSubmit(true)}>
+            Submit Answer
+          </Button>
+          <Button size="sm" variant="ghost" disabled={submitting} onClick={() => handleSubmit(false)}>
+            Skip
+          </Button>
+        </div>
+      ) : null}
+    </div>
   );
 };
 

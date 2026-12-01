@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,11 @@ import (
 	"github.com/Hanwen-Jiang/openreins/internal/harness"
 	"github.com/Hanwen-Jiang/openreins/internal/protocol"
 )
+
+type pendingChatQuestion struct {
+	ApprovalID string
+	CardMsgID  string
+}
 
 // HostEntryController manages host-side entry dispatch, HITL Feishu callbacks, and opt-in Feishu WS loops.
 type HostEntryController struct {
@@ -29,15 +35,56 @@ type HostEntryController struct {
 
 	seenMu  sync.Mutex
 	seenIDs map[string]time.Time
+
+	qMu           sync.Mutex
+	chatQuestions map[string]pendingChatQuestion
 }
 
 func NewHostEntryController(hm *harness.Manager, sessionStorePath string) *HostEntryController {
 	return &HostEntryController{
-		harnessMgr: hm,
-		sessions:   feishu.NewSessionStore(sessionStorePath),
-		wsLoops:    make(map[string]context.CancelFunc),
-		seenIDs:    make(map[string]time.Time),
+		harnessMgr:    hm,
+		sessions:      feishu.NewSessionStore(sessionStorePath),
+		wsLoops:       make(map[string]context.CancelFunc),
+		seenIDs:       make(map[string]time.Time),
+		chatQuestions: make(map[string]pendingChatQuestion),
 	}
+}
+
+func (c *HostEntryController) setPendingChatQuestion(chatID, approvalID, cardMsgID string) {
+	if chatID == "" || approvalID == "" {
+		return
+	}
+	c.qMu.Lock()
+	c.chatQuestions[chatID] = pendingChatQuestion{ApprovalID: approvalID, CardMsgID: cardMsgID}
+	c.qMu.Unlock()
+}
+
+func (c *HostEntryController) getPendingChatQuestion(chatID string) (pendingChatQuestion, bool) {
+	if chatID == "" {
+		return pendingChatQuestion{}, false
+	}
+	c.qMu.Lock()
+	pq, ok := c.chatQuestions[chatID]
+	c.qMu.Unlock()
+	if !ok || pq.ApprovalID == "" {
+		return pendingChatQuestion{}, false
+	}
+	if _, _, _, alive := c.harnessMgr.Broker().GetPendingState(pq.ApprovalID); !alive {
+		c.clearPendingChatQuestion(chatID, pq.ApprovalID)
+		return pendingChatQuestion{}, false
+	}
+	return pq, true
+}
+
+func (c *HostEntryController) clearPendingChatQuestion(chatID, approvalID string) {
+	if chatID == "" {
+		return
+	}
+	c.qMu.Lock()
+	if cur, ok := c.chatQuestions[chatID]; ok && (approvalID == "" || cur.ApprovalID == approvalID) {
+		delete(c.chatQuestions, chatID)
+	}
+	c.qMu.Unlock()
 }
 
 func (c *HostEntryController) markSeen(id string) bool {
@@ -90,14 +137,15 @@ func (c *HostEntryController) HandleRPC(ctx context.Context, method string, para
 
 	case "entry.card_action":
 		var req struct {
-			ApprovalID string `json:"approval_id"`
-			Approved   bool   `json:"approved"`
-			Note       string `json:"note"`
+			ApprovalID string            `json:"approval_id"`
+			Approved   bool              `json:"approved"`
+			Note       string            `json:"note"`
+			Answers    map[string]string `json:"answers,omitempty"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil || req.ApprovalID == "" {
 			return nil, protocol.NewRPCError(protocol.CodeInvalidParams, "approval_id required"), true
 		}
-		prompt, resolved := c.harnessMgr.Broker().Resolve(req.ApprovalID, req.Approved, req.Note)
+		prompt, resolved := c.harnessMgr.Broker().ResolveWithAnswers(req.ApprovalID, req.Approved, req.Note, req.Answers)
 		return map[string]any{"resolved": resolved, "tool_name": prompt.ToolName, "approved": req.Approved}, nil, true
 
 	case "entry.feishu_ws_sync":
@@ -376,6 +424,59 @@ func (c *HostEntryController) handleFeishuWSPayload(
 				"toast": map[string]any{"type": "success", "content": "已切换到会话 #" + truncateID(sid)},
 				"card":  map[string]any{"type": "raw", "data": card},
 			})
+
+		case "reins_answer_question":
+			aid, _ := val["approval_id"].(string)
+			if aid == "" {
+				return json.Marshal(map[string]any{
+					"toast": map[string]any{"type": "warning", "content": "Missing question approval ID"},
+				})
+			}
+			useRec, _ := val["use_recommended"].(bool)
+			if useRec {
+				prompt, finalAns, ok := c.harnessMgr.Broker().ApplyRecommendedAll(aid)
+				if !ok {
+					c.clearPendingChatQuestion(chatID, aid)
+					return json.Marshal(map[string]any{
+						"toast": map[string]any{"type": "info", "content": "该问题已完成或已失效"},
+					})
+				}
+				c.clearPendingChatQuestion(chatID, aid)
+				card := c.buildQuestionResolvedCard(prompt, finalAns)
+				return json.Marshal(map[string]any{
+					"toast": map[string]any{"type": "success", "content": "已采用推荐选项并继续运行"},
+					"card":  map[string]any{"type": "raw", "data": card},
+				})
+			}
+
+			qIdx := intFromAny(val["q_index"])
+			optIdx := intFromAny(val["opt_index"])
+			submitMulti, _ := val["submit_multi"].(bool)
+			customText, _ := val["custom_text"].(string)
+			prompt, partial, multi, finished, finalAns, ok := c.harnessMgr.Broker().StepQuestionChoice(aid, qIdx, optIdx, customText, submitMulti)
+			if !ok {
+				c.clearPendingChatQuestion(chatID, aid)
+				return json.Marshal(map[string]any{
+					"toast": map[string]any{"type": "info", "content": "该问题已完成或已失效"},
+				})
+			}
+			if finished {
+				c.clearPendingChatQuestion(chatID, aid)
+				card := c.buildQuestionResolvedCard(prompt, finalAns)
+				return json.Marshal(map[string]any{
+					"toast": map[string]any{"type": "success", "content": "已回传选择并继续运行"},
+					"card":  map[string]any{"type": "raw", "data": card},
+				})
+			}
+			card := c.buildQuestionCard(chatID, prompt.Harness, prompt.SessionID, aid, prompt.Questions, partial, multi)
+			toastMsg := fmt.Sprintf("已记录 Q%d，请继续下一题", qIdx+1)
+			if qIdx >= 0 && qIdx < len(prompt.Questions) && prompt.Questions[qIdx].MultiSelect && !submitMulti {
+				toastMsg = "已更新多选勾选项"
+			}
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": toastMsg},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
 		}
 
 		if aid, _ := val["approval_id"].(string); aid != "" {
@@ -458,6 +559,34 @@ func (c *HostEntryController) processFeishuMessage(
 	effPerm := prefs.PermissionMode
 
 	plan := feishu.ParseMessage(extractedText, quotedPtr, effHarness, addressed)
+
+	// Intercept plain-text replies (custom answers or "1"/"2" shortcuts) when a structured question is pending in this chat.
+	if pq, hasPQ := c.getPendingChatQuestion(msg.ChatID); hasPQ && addressed && strings.TrimSpace(extractedText) != "" && len(resources) == 0 {
+		if plan != nil && (plan.Action == "clear" || plan.ExplicitNew) {
+			c.harnessMgr.Broker().ResolveWithAnswers(pq.ApprovalID, false, "Cancelled by user", nil)
+			c.clearPendingChatQuestion(msg.ChatID, pq.ApprovalID)
+		} else if plan == nil || plan.Action == "run" {
+			if prompt, partial, _, ok := c.harnessMgr.Broker().GetPendingState(pq.ApprovalID); ok {
+				finalAns := harness.ParseFreeTextQuestionAnswer(prompt.Questions, partial, extractedText)
+				c.harnessMgr.Broker().ResolveWithAnswers(pq.ApprovalID, true, strings.TrimSpace(extractedText), finalAns)
+				c.clearPendingChatQuestion(msg.ChatID, pq.ApprovalID)
+				if pq.CardMsgID != "" {
+					_ = client.PatchCard(ctx, pq.CardMsgID, c.buildQuestionResolvedCard(prompt, finalAns))
+				}
+				ansSummary := harness.FormatQuestionAnswersForAgent(prompt.Questions, finalAns, extractedText, true)
+				_, _ = client.ReplyCard(ctx, msg.MessageID, msg.ChatID, feishu.BuildCardV2(
+					"Answer Received · Continuing #"+truncateID(prompt.SessionID),
+					prompt.Harness,
+					ansSummary,
+					"OpenReins HITL",
+					"green",
+					nil,
+				))
+				return
+			}
+		}
+	}
+
 	if plan == nil && addressed && len(resources) > 0 {
 		const defImgPrompt = "Please inspect the attached image/file."
 		if quotedPtr != nil {
@@ -938,6 +1067,20 @@ func (c *HostEntryController) watchRunToFeishu(
 					)
 					_, _ = client.ReplyCard(wctx, replyMID, chatID, card)
 				}
+			case "question_request":
+				aid := ev.Event.ApprovalID
+				if aid != "" && !seenApproval[aid] {
+					seenApproval[aid] = true
+					qCard := c.buildQuestionCard(chatID, binding.Harness, binding.SessionID, aid, ev.Event.Questions, nil, nil)
+					if qMsgID, rerr := client.ReplyCard(wctx, replyMID, chatID, qCard); rerr == nil && qMsgID != "" {
+						c.sessions.Bind(binding, []string{qMsgID}, threadID, rootID, chatID)
+						c.setPendingChatQuestion(chatID, aid, qMsgID)
+					} else {
+						c.setPendingChatQuestion(chatID, aid, "")
+					}
+				}
+			case "approval_resolved":
+				c.clearPendingChatQuestion(chatID, ev.Event.ApprovalID)
 			}
 
 			if lastStatus == "completed" || lastStatus == "cancelled" || lastStatus == "error" {
@@ -1753,4 +1896,152 @@ func ensureResourceExt(name, mimeType, resType string) string {
 		return name + ".png"
 	}
 	return name
+}
+
+func intFromAny(v any) int {
+	switch tv := v.(type) {
+	case int:
+		return tv
+	case int64:
+		return int(tv)
+	case float64:
+		return int(tv)
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(tv))
+		if err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func shortButtonLabel(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if idx := strings.IndexAny(s, "（("); idx > 4 && !strings.HasPrefix(s, "(") {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if strings.HasPrefix(s, "(Recommended) ") {
+		s = "★ " + strings.TrimPrefix(s, "(Recommended) ")
+	}
+	rs := []rune(s)
+	if maxRunes > 0 && len(rs) > maxRunes {
+		return string(rs[:maxRunes-1]) + "…"
+	}
+	return s
+}
+
+func (c *HostEntryController) buildQuestionCard(
+	chatID, harnessName, sessionID, approvalID string,
+	questions []harness.QuestionItem,
+	partial map[int]string,
+	multi map[int]map[int]bool,
+) map[string]any {
+	total := len(questions)
+	if total == 0 {
+		return feishu.BuildCardV2("Agent Question", harnessName, "Waiting for user input.", "Reply directly with your answer", "orange", nil)
+	}
+	curIdx := 0
+	for i := range questions {
+		if strings.TrimSpace(partial[i]) == "" {
+			curIdx = i
+			break
+		}
+	}
+	q := questions[curIdx]
+
+	var sb strings.Builder
+	for i := 0; i < total; i++ {
+		if ans := strings.TrimSpace(partial[i]); ans != "" {
+			sb.WriteString(fmt.Sprintf("✅ **Q%d**: %s\n> %s\n\n", i+1, questions[i].Question, ans))
+		}
+	}
+	titlePrefix := fmt.Sprintf("Q%d/%d", curIdx+1, total)
+	if q.Header != "" {
+		titlePrefix += " · " + q.Header
+	}
+	sb.WriteString(fmt.Sprintf("**%s**: %s\n", titlePrefix, q.Question))
+	if q.MultiSelect {
+		sb.WriteString("_(可多选：点击选项切换勾选，再点下方「确认提交本题」)_\n")
+	}
+	sb.WriteByte('\n')
+
+	selMap := multi[curIdx]
+	var buttons []feishu.ChoiceButton
+	for oi, opt := range q.Options {
+		prefix := fmt.Sprintf("%d.", oi+1)
+		btnType := "default"
+		if q.MultiSelect {
+			if selMap[oi] {
+				prefix = fmt.Sprintf("[✓] %d.", oi+1)
+				btnType = "primary"
+			} else {
+				prefix = fmt.Sprintf("[ ] %d.", oi+1)
+			}
+		} else if oi == 0 && strings.Contains(strings.ToLower(opt.Label), "recommended") {
+			btnType = "primary"
+		}
+		if opt.Description != "" {
+			sb.WriteString(fmt.Sprintf("%s **%s** — %s\n", prefix, opt.Label, opt.Description))
+		} else {
+			sb.WriteString(fmt.Sprintf("%s **%s**\n", prefix, opt.Label))
+		}
+		if len(buttons) < 8 {
+			buttons = append(buttons, feishu.ChoiceButton{
+				Label: fmt.Sprintf("#%d %s", oi+1, shortButtonLabel(opt.Label, 20)),
+				Type:  btnType,
+				Value: map[string]any{
+					"action":      "reins_answer_question",
+					"chat_id":     chatID,
+					"approval_id": approvalID,
+					"q_index":     curIdx,
+					"opt_index":   oi,
+				},
+			})
+		}
+	}
+	if q.MultiSelect && len(q.Options) > 0 {
+		buttons = append(buttons, feishu.ChoiceButton{
+			Label: "确认提交本题",
+			Type:  "primary",
+			Value: map[string]any{
+				"action":       "reins_answer_question",
+				"chat_id":      chatID,
+				"approval_id":  approvalID,
+				"q_index":      curIdx,
+				"submit_multi": true,
+			},
+		})
+	}
+	if total > 1 {
+		buttons = append(buttons, feishu.ChoiceButton{
+			Label: "全部采用推荐项",
+			Type:  "primary",
+			Value: map[string]any{
+				"action":          "reins_answer_question",
+				"chat_id":         chatID,
+				"approval_id":     approvalID,
+				"use_recommended": true,
+			},
+		})
+	}
+	sb.WriteString("\n_点击下方按钮选择，或直接发送文字 / 编号（如 `1`）输入自定义回答_")
+	sub := fmt.Sprintf("%s · Session #%s · Question %d/%d", harnessName, truncateID(sessionID), curIdx+1, total)
+	return feishu.BuildActionCardV2("需要你确认 · Clarifying Question", sub, sb.String(), "OpenReins HILOOP · 回答后将自动继续执行", "orange", buttons)
+}
+
+func (c *HostEntryController) buildQuestionResolvedCard(prompt harness.ApprovalPrompt, answers map[string]string) map[string]any {
+	var sb strings.Builder
+	if len(prompt.Questions) > 0 {
+		for i, q := range prompt.Questions {
+			ans := strings.TrimSpace(answers[strconv.Itoa(i)])
+			if ans == "" {
+				ans = "Skipped"
+			}
+			sb.WriteString(fmt.Sprintf("✅ **Q%d (%s)**: %s\n", i+1, q.Question, ans))
+		}
+	} else {
+		sb.WriteString("✅ Answered via Feishu Card 2.0.")
+	}
+	sub := fmt.Sprintf("%s · Session #%s", prompt.Harness, truncateID(prompt.SessionID))
+	return feishu.BuildCardV2("已提交回答 · Answers Submitted", sub, sb.String(), "OpenReins HITL · Resuming agent execution", "green", nil)
 }

@@ -433,25 +433,34 @@ func (c *claudeAdapter) StartRun(
 					}
 				}
 			case "control_request":
-				// Claude Code stream-json control_request HITL hook
+				// Claude Code stream-json control_request HITL hook (approvals & AskUserQuestion)
 				if broker != nil {
 					reqID := strVal(obj["request_id"])
 					reqBody, _ := obj["request"].(map[string]any)
 					toolName := strVal(reqBody["tool_name"])
 					ab, _ := json.Marshal(reqBody["input"])
+					qs, isQ := ParseToolQuestions(toolName, string(ab))
+					pKind := "approval"
+					evKind := "approval_request"
+					if isQ {
+						pKind = "question"
+						evKind = "question_request"
+					}
 					prompt := ApprovalPrompt{
 						ApprovalID: "apr_" + randHex(6),
+						Kind:       pKind,
 						RunID:      req.RunID,
 						Harness:    "claude-code",
 						SessionID:  curSession,
 						ToolName:   toolName,
-						ToolArgs:   truncateStr(string(ab), 800),
+						ToolArgs:   truncateStr(string(ab), 1600),
+						Questions:  qs,
 						CreatedAt:  time.Now().Unix(),
 					}
-					approved, note, _ := broker.RequestApproval(runCtx, prompt, func(p ApprovalPrompt) {
+					approved, note, answers, _ := broker.RequestDecision(runCtx, prompt, func(p ApprovalPrompt) {
 						emit(LiveEvent{
 							RunID: req.RunID, Harness: "claude-code", Scope: scopeName, SessionID: curSession, Status: "waiting_approval",
-							Event: TranscriptEvent{Index: idx, Kind: "approval_request", ToolName: p.ToolName, ToolArgs: p.ToolArgs, ApprovalID: p.ApprovalID, Timestamp: p.CreatedAt},
+							Event: TranscriptEvent{Index: idx, Kind: evKind, ToolName: p.ToolName, ToolArgs: p.ToolArgs, Questions: p.Questions, ApprovalID: p.ApprovalID, Timestamp: p.CreatedAt},
 						})
 						idx++
 					})
@@ -463,7 +472,11 @@ func (c *claudeAdapter) StartRun(
 					idx++
 					respPayload := map[string]any{"behavior": "deny", "message": "Denied by user"}
 					if approved {
-						respPayload = map[string]any{"behavior": "allow", "updatedInput": reqBody["input"]}
+						updatedInput := reqBody["input"]
+						if isQ {
+							updatedInput = BuildClaudeUpdatedQuestionInput(reqBody["input"], answers, note)
+						}
+						respPayload = map[string]any{"behavior": "allow", "updatedInput": updatedInput}
 					}
 					_ = writeLine(map[string]any{
 						"type": "control_response",

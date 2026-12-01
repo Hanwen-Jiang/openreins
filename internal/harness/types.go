@@ -18,20 +18,36 @@ type SessionSummary struct {
 	UpdatedAt int64  `json:"updated_at"`
 }
 
+// QuestionOption describes a selectable option in an interactive harness question prompt.
+type QuestionOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// QuestionItem describes a single clarifying question emitted by ask_question / AskUserQuestion / requestUserInput.
+type QuestionItem struct {
+	ID          string           `json:"id,omitempty"`
+	Header      string           `json:"header,omitempty"`
+	Question    string           `json:"question"`
+	Options     []QuestionOption `json:"options,omitempty"`
+	MultiSelect bool             `json:"multi_select,omitempty"`
+}
+
 // TranscriptEvent represents a normalized timeline event for the workbench UI and Handoff.
 // Hidden private reasoning is never emitted as assistant prose.
 type TranscriptEvent struct {
-	Index      int    `json:"index"`
-	Kind       string `json:"kind"` // "user" | "assistant_text" | "thinking_summary" | "tool_call" | "approval_request" | "approval_resolved" | "status" | "error"
-	Content    string `json:"content,omitempty"`
-	ToolName   string `json:"tool_name,omitempty"`
-	ToolID     string `json:"tool_id,omitempty"`
-	ToolStatus string `json:"tool_status,omitempty"` // "running" | "success" | "error"
-	ToolArgs   string `json:"tool_args,omitempty"`
-	ToolOutput string `json:"tool_output,omitempty"`
-	ApprovalID string `json:"approval_id,omitempty"`
-	Approved   *bool  `json:"approved,omitempty"`
-	Timestamp  int64  `json:"timestamp,omitempty"`
+	Index      int            `json:"index"`
+	Kind       string         `json:"kind"` // "user" | "assistant_text" | "thinking_summary" | "tool_call" | "approval_request" | "question_request" | "approval_resolved" | "status" | "error"
+	Content    string         `json:"content,omitempty"`
+	ToolName   string         `json:"tool_name,omitempty"`
+	ToolID     string         `json:"tool_id,omitempty"`
+	ToolStatus string         `json:"tool_status,omitempty"` // "running" | "success" | "error"
+	ToolArgs   string         `json:"tool_args,omitempty"`
+	ToolOutput string         `json:"tool_output,omitempty"`
+	Questions  []QuestionItem `json:"questions,omitempty"`
+	ApprovalID string         `json:"approval_id,omitempty"`
+	Approved   *bool          `json:"approved,omitempty"`
+	Timestamp  int64          `json:"timestamp,omitempty"`
 }
 
 // PromptAttachment represents an uploaded file/image or workspace @mention attached to a run.

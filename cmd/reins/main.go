@@ -464,22 +464,25 @@ func runMCPPermBridge(args []string) error {
 
 			approved := false
 			note := "Denied by OpenReins"
+			var answers map[string]string
 			if *brokerURL != "" {
 				payload, _ := json.Marshal(map[string]string{
 					"run_id":    *runID,
 					"tool_name": tName,
 					"tool_args": string(tInputBytes),
 				})
-				resp, err := (&http.Client{Timeout: 16 * time.Minute}).Post(*brokerURL+"/approve", "application/json", bytes.NewReader(payload))
+				resp, err := (&http.Client{Timeout: 32 * time.Minute}).Post(*brokerURL+"/approve", "application/json", bytes.NewReader(payload))
 				if err == nil {
 					body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 					_ = resp.Body.Close()
 					var out struct {
-						Approved bool   `json:"approved"`
-						Note     string `json:"note"`
+						Approved bool              `json:"approved"`
+						Note     string            `json:"note"`
+						Answers  map[string]string `json:"answers"`
 					}
 					if json.Unmarshal(body, &out) == nil {
 						approved = out.Approved
+						answers = out.Answers
 						if out.Note != "" {
 							note = out.Note
 						}
@@ -488,7 +491,11 @@ func runMCPPermBridge(args []string) error {
 			}
 			decision := map[string]any{"behavior": "deny", "message": note}
 			if approved {
-				decision = map[string]any{"behavior": "allow", "updatedInput": callP.Arguments["input"]}
+				updatedInput := callP.Arguments["input"]
+				if strings.EqualFold(tName, "AskUserQuestion") || strings.HasSuffix(tName, "AskUserQuestion") || len(answers) > 0 {
+					updatedInput = harness.BuildClaudeUpdatedQuestionInput(callP.Arguments["input"], answers, note)
+				}
+				decision = map[string]any{"behavior": "allow", "updatedInput": updatedInput}
 			}
 			decJSON, _ := json.Marshal(decision)
 			result = map[string]any{

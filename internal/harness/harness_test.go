@@ -171,3 +171,110 @@ func TestReadOnlyRealHostSessionDiscovery(t *testing.T) {
 		t.Logf("adapter %-12s discovered %d real sessions", ad.ID(), len(items))
 	}
 }
+
+func TestCodexSubagentAndSystemBlockFiltering(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Child subagent rollout must be skipped
+	subPath := filepath.Join(tmp, "rollout-sub.jsonl")
+	subLines := []string{
+		`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"sub-1","cwd":"E:\\proj","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1"}}}}}`,
+		`{"type":"response_item","timestamp":"2026-12-01T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check git status"}]}}`,
+	}
+	if err := os.WriteFile(subPath, []byte(strings.Join(subLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, skip := summarizeCodexRollout(subPath)
+	if !skip {
+		t.Fatal("expected Codex subagent thread to be skipped")
+	}
+
+	// 2. Normal rollout with AGENTS.md & external_codex_apps_open_page wrapper picks real prompt
+	mainPath := filepath.Join(tmp, "rollout-main.jsonl")
+	mainLines := []string{
+		`{"type":"session_meta","timestamp":"2026-12-01T10:00:00Z","payload":{"id":"main-1","cwd":"E:\\proj","source":"vscode"}}`,
+		`{"type":"response_item","timestamp":"2026-12-01T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for E:\\proj\n<INSTRUCTIONS>Rule</INSTRUCTIONS>"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-01T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<external_codex_apps_open_page>{\"page_id\":null}</external_codex_apps_open_page>"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-01T10:00:03Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor auth handler"}]}}`,
+	}
+	if err := os.WriteFile(mainPath, []byte(strings.Join(mainLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sid, cwd, title, skipMain := summarizeCodexRollout(mainPath)
+	if skipMain || sid != "main-1" || cwd != `E:\proj` || title != "Refactor auth handler" {
+		t.Fatalf("unexpected Codex summary: skip=%v sid=%q cwd=%q title=%q", skipMain, sid, cwd, title)
+	}
+	evs, err := ParseCodexRolloutFile(mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1 || evs[0].Content != "Refactor auth handler" {
+		t.Fatalf("expected wrapped UI/system blocks stripped from transcript, got %+v", evs)
+	}
+}
+
+func TestAntigravityArgsAndSubagentExtraction(t *testing.T) {
+	tmp := t.TempDir()
+	home := tmp
+	brainDir := filepath.Join(home, ".gemini", "antigravity", "brain")
+
+	// 1. Subagent transcript starting with SYSTEM_MESSAGE and zero USER_INPUT
+	subLogs := filepath.Join(brainDir, "subagent-1234", ".system_generated", "logs")
+	_ = os.MkdirAll(subLogs, 0o755)
+	_ = os.WriteFile(filepath.Join(subLogs, "transcript.jsonl"), []byte(`{"type":"SYSTEM_MESSAGE","content":"Internal system"}`+"\n"), 0o644)
+	_, _, isSub := extractAGMetaFromTranscript(filepath.Join(subLogs, "transcript.jsonl"), nil)
+	if !isSub {
+		t.Fatal("expected SYSTEM_MESSAGE-only Antigravity conversation to be flagged as subagent")
+	}
+
+	// 2. Normal conversation with compact "args" key and update_focus
+	convID := "conv-abcd1234"
+	convLogs := filepath.Join(brainDir, convID, ".system_generated", "logs")
+	_ = os.MkdirAll(convLogs, 0o755)
+	lines := []string{
+		`{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T10:00:00Z","content":"<CONTEXT_SUMMARY>Old context</CONTEXT_SUMMARY><USER_REQUEST>Check README in /mnt/e/workspace/demo</USER_REQUEST>"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T10:00:01Z","tool_calls":[{"name":"update_focus","args":{"focus":"\"Testing\""}},{"name":"read_file","args":{"Path":"\"/mnt/e/workspace/demo/README.md\""}}],"content":"Updated README."} `,
+	}
+	_ = os.WriteFile(filepath.Join(convLogs, "transcript.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+
+	sc := &scope.Manager{HostOS: "linux", WSLHome: home}
+	ad := NewAntigravityAdapter()
+	evs, err := ad.GetTranscript(context.Background(), sc, "wsl", convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 3 {
+		t.Fatalf("expected 3 events (update_focus skipped), got %+v", evs)
+	}
+	if evs[0].Content != "Check README in /mnt/e/workspace/demo" {
+		t.Fatalf("expected CONTEXT_SUMMARY stripped, got %q", evs[0].Content)
+	}
+	if evs[1].ToolName != "read_file" || evs[1].ToolArgs == "null" || !strings.Contains(evs[1].ToolArgs, "/mnt/e/workspace/demo/README.md") {
+		t.Fatalf("unexpected tool call args: %+v", evs[1])
+	}
+}
+
+func TestCodeBuddyJSONLParsing(t *testing.T) {
+	tmp := t.TempDir()
+	jpath := filepath.Join(tmp, "cb-session-1.jsonl")
+	lines := []string{
+		`{"type":"message","role":"user","cwd":"e:\\jhw\\demo","timestamp":"2026-12-01T10:00:00Z","content":[{"type":"input_text","text":"Run unit tests"}]}`,
+		`{"type":"function_call","name":"Bash","callId":"call_1","arguments":"{\"command\":\"go test ./...\"}","timestamp":"2026-12-01T10:00:01Z"}`,
+		`{"type":"function_call_output","callId":"call_1","output":"PASS","timestamp":"2026-12-01T10:00:02Z"}`,
+		`{"type":"message","role":"assistant","timestamp":"2026-12-01T10:00:03Z","content":[{"type":"output_text","text":"All tests passed.<｜｜DSML｜｜function_calls><invoke/>"}]}`,
+	}
+	if err := os.WriteFile(jpath, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sid, cwd, title := summarizeCodeBuddyJSONL(jpath)
+	if sid != "cb-session-1" || cwd != `e:\jhw\demo` || title != "Run unit tests" {
+		t.Fatalf("unexpected CodeBuddy summary: sid=%q cwd=%q title=%q", sid, cwd, title)
+	}
+	evs, err := ParseCodeBuddyTranscriptFile(jpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 4 || evs[3].Content != "All tests passed." {
+		t.Fatalf("unexpected CodeBuddy events: %+v", evs)
+	}
+}

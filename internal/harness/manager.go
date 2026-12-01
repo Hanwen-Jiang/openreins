@@ -86,8 +86,10 @@ func (m *Manager) Broker() *ApprovalBroker {
 
 // ListSessions discovers sessions across one or all harnesses.
 func (m *Manager) ListSessions(ctx context.Context, harnessFilter string, limit int) ([]SessionSummary, error) {
-	if limit <= 0 || limit > 120 {
-		limit = 40
+	if limit <= 0 {
+		limit = 120
+	} else if limit > 300 {
+		limit = 300
 	}
 	sc := m.host.Scopes()
 	if harnessFilter != "" {
@@ -101,7 +103,7 @@ func (m *Manager) ListSessions(ctx context.Context, harnessFilter string, limit 
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var all []SessionSummary
-	perAdapter := 15
+	perAdapter := 40
 	for _, a := range m.adapters {
 		wg.Add(1)
 		go func(ad Adapter) {

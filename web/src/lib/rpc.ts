@@ -10,10 +10,16 @@ type PendingCall = {
   timer: number;
 };
 
+type QueuedSend = {
+  send: () => void;
+  reject: (err: Error) => void;
+};
+
 export class HostRPCClient {
   private ws: WebSocket | null = null;
   private seq = 1;
   private pending = new Map<string, PendingCall>();
+  private openQueue: QueuedSend[] = [];
   private listeners = new Set<(n: RPCNotification) => void>();
   private statusListeners = new Set<(connected: boolean) => void>();
   private closed = false;
@@ -37,6 +43,10 @@ export class HostRPCClient {
 
     ws.onopen = () => {
       this.statusListeners.forEach((cb) => cb(true));
+      const queued = this.openQueue.splice(0, this.openQueue.length);
+      for (const q of queued) {
+        q.send();
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -67,6 +77,10 @@ export class HostRPCClient {
     ws.onclose = () => {
       this.ws = null;
       this.statusListeners.forEach((cb) => cb(false));
+      const queued = this.openQueue.splice(0, this.openQueue.length);
+      for (const q of queued) {
+        q.reject(new Error("WebSocket disconnected before opening"));
+      }
       this.pending.forEach((p) => {
         window.clearTimeout(p.timer);
         p.reject(new Error("WebSocket disconnected"));
@@ -90,17 +104,50 @@ export class HostRPCClient {
 
   call<T = any>(method: string, params: Record<string, any> = {}, timeoutMs = 30000): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        reject(new Error("Relay WebSocket not connected"));
+      if (this.closed) {
+        reject(new Error("Relay WebSocket closed"));
         return;
       }
-      const id = `r_${this.seq++}`;
-      const timer = window.setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`RPC timeout: ${method}`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      const dispatch = () => {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          reject(new Error("Relay WebSocket not connected"));
+          return;
+        }
+        const id = `r_${this.seq++}`;
+        const timer = window.setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`RPC timeout: ${method}`));
+        }, timeoutMs);
+        this.pending.set(id, { resolve, reject, timer });
+        this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      };
+
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        dispatch();
+        return;
+      }
+      if (!this.ws || this.ws.readyState === WebSocket.CONNECTING) {
+        const queueTimer = window.setTimeout(() => {
+          const idx = this.openQueue.findIndex((q) => q === entry);
+          if (idx >= 0) {
+            this.openQueue.splice(idx, 1);
+            reject(new Error(`RPC timeout waiting for WebSocket: ${method}`));
+          }
+        }, timeoutMs);
+        const entry: QueuedSend = {
+          send: () => {
+            window.clearTimeout(queueTimer);
+            dispatch();
+          },
+          reject: (err) => {
+            window.clearTimeout(queueTimer);
+            reject(err);
+          },
+        };
+        this.openQueue.push(entry);
+        return;
+      }
+      reject(new Error("Relay WebSocket not connected"));
     });
   }
 

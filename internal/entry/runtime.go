@@ -79,12 +79,13 @@ func (c *HostEntryController) HandleRPC(ctx context.Context, method string, para
 			Scope        string `json:"scope"`
 			Harness      string `json:"harness"`
 			Model        string `json:"model"`
+			AllowedChats string `json:"allowed_chats"`
 			LivingDoc    string `json:"living_doc_token"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil || req.ConnectionID == "" {
 			return nil, protocol.NewRPCError(protocol.CodeInvalidParams, "connection_id required"), true
 		}
-		c.syncFeishuWS(req.ConnectionID, req.Enabled, req.AppID, req.AppSecret, req.RootID, req.Scope, req.Harness, req.Model, req.LivingDoc)
+		c.syncFeishuWS(req.ConnectionID, req.Enabled, req.AppID, req.AppSecret, req.RootID, req.Scope, req.Harness, req.Model, req.AllowedChats, req.LivingDoc)
 		return map[string]any{"ok": true, "running": req.Enabled && req.AppID != "" && req.AppSecret != ""}, nil, true
 	}
 	return nil, nil, false
@@ -118,7 +119,7 @@ func (c *HostEntryController) dispatchToHarness(ctx context.Context, conn Connec
 	}, nil
 }
 
-func (c *HostEntryController) syncFeishuWS(connID string, enabled bool, appID, appSecret, rootID, scopeName, defaultHarness, model, livingDoc string) {
+func (c *HostEntryController) syncFeishuWS(connID string, enabled bool, appID, appSecret, rootID, scopeName, defaultHarness, model, allowedChats, livingDoc string) {
 	c.mu.Lock()
 	if cancel, ok := c.wsLoops[connID]; ok {
 		cancel()
@@ -132,10 +133,20 @@ func (c *HostEntryController) syncFeishuWS(connID string, enabled bool, appID, a
 	c.wsLoops[connID] = cancel
 	c.mu.Unlock()
 
+	var chatAllow map[string]bool
+	if strings.TrimSpace(allowedChats) != "" {
+		chatAllow = make(map[string]bool)
+		for _, item := range strings.Split(allowedChats, ",") {
+			if id := strings.TrimSpace(item); id != "" {
+				chatAllow[id] = true
+			}
+		}
+	}
+
 	client := feishu.NewClient(appID, appSecret)
 	go func() {
 		_ = feishu.RunWSClient(wctx, appID, appSecret, func(hctx context.Context, msgType string, payload []byte) ([]byte, error) {
-			return c.handleFeishuWSPayload(hctx, client, rootID, scopeName, defaultHarness, model, livingDoc, msgType, payload)
+			return c.handleFeishuWSPayload(hctx, client, rootID, scopeName, defaultHarness, model, chatAllow, livingDoc, msgType, payload)
 		})
 	}()
 }
@@ -143,7 +154,9 @@ func (c *HostEntryController) syncFeishuWS(connID string, enabled bool, appID, a
 func (c *HostEntryController) handleFeishuWSPayload(
 	ctx context.Context,
 	client *feishu.Client,
-	defaultRootID, defaultScope, defaultHarness, defaultModel, livingDoc string,
+	defaultRootID, defaultScope, defaultHarness, defaultModel string,
+	chatAllow map[string]bool,
+	livingDoc string,
 	msgType string,
 	payload []byte,
 ) ([]byte, error) {
@@ -200,6 +213,9 @@ func (c *HostEntryController) handleFeishuWSPayload(
 	}
 
 	msg := ev.Event.Message
+	if len(chatAllow) > 0 && !chatAllow[msg.ChatID] {
+		return []byte(`{}`), nil
+	}
 	var contentObj struct {
 		Text string `json:"text"`
 	}

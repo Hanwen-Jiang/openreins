@@ -374,6 +374,7 @@ export async function handleEntriesAPI(
                 scope: next.scope || "",
                 harness: next.harness || "",
                 model: next.model || "",
+                allowed_chats: curCfg.allowed_chats || "",
                 living_doc_token: curCfg.living_doc_token || "",
               }),
               8000
@@ -385,6 +386,18 @@ export async function handleEntriesAPI(
         return jsonResp({ entry: redactEntry(next, url.origin) });
       }
       if (request.method === "DELETE") {
+        if (existing.kind === "feishu") {
+          try {
+            const stub = env.HOST_RELAY.getByName(existing.host_id);
+            await stub.dispatchRequest(
+              "entry.feishu_ws_sync",
+              JSON.stringify({ connection_id: existing.id, enabled: false }),
+              5000
+            );
+          } catch {
+            // host may be offline
+          }
+        }
         await env.DB.prepare("DELETE FROM entry_connections WHERE id = ? AND user_id = ?")
           .bind(entryId, claims.user_id)
           .run();

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Copy, Eye, KeyRound, Play, Plus, RefreshCw, RotateCcw, Trash2, Webhook, X } from "lucide-react";
 import { apiFetch } from "../lib/rpc";
 import type { HostInfo, HostSummary } from "../types";
+import { SetupGuide, type SetupGroup } from "./ui/setup-guide-clean";
 
 interface EntryField {
   name: string;
@@ -45,6 +46,33 @@ interface Props {
   activeHostId: string;
   hostInfo: HostInfo | null;
 }
+
+const FEISHU_SETUP_GROUPS: SetupGroup[] = [
+  {
+    id: "feishu-app",
+    title: "1. Create a dedicated Feishu App (open.feishu.cn/app)",
+    tasks: [
+      { id: "new-app", label: "Create a separate Self-Built App for OpenReins (do not reuse High-Order's running App ID)" },
+      { id: "bot-cap", label: "Enable Bot capability & add im:message permissions" },
+    ],
+  },
+  {
+    id: "feishu-ws",
+    title: "2. Enable Outbound WebSocket Long Connection",
+    tasks: [
+      { id: "ws-events", label: "In Events & Callbacks, switch both Event & Callback mode to Long Connection (长连接)" },
+      { id: "ws-subs", label: "Subscribe to im.message.receive_v1 & card.action.trigger, then publish a version" },
+    ],
+  },
+  {
+    id: "feishu-bind",
+    title: "3. Connect & Enable in OpenReins",
+    tasks: [
+      { id: "fill-creds", label: "Paste App ID (cli_...) + App Secret below; leave optional fields blank to start" },
+      { id: "toggle-on", label: "Click Create Connection, then click Disabled -> Enabled in the table below" },
+    ],
+  },
+];
 
 export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo }) => {
   const [schemas, setSchemas] = useState<EntrySchema[]>([]);
@@ -260,7 +288,9 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
 
             {currentSchema && (
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 10, paddingTop: 6, borderTop: "1px solid var(--line)" }}>
-                {currentSchema.fields.map((f) => (
+                {currentSchema.fields
+                  .filter((f) => !(selectedKind === "feishu" && f.name === "verification_token" && configDraft.channel_mode !== "webhook"))
+                  .map((f) => (
                   <div key={f.name}>
                     <label style={{ fontSize: 11.5, color: "var(--text-2)", display: "block", marginBottom: 4 }}>
                       {f.label} {f.required ? "*" : ""}
@@ -315,6 +345,13 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
             </div>
           </form>
         </div>
+
+        {selectedKind === "feishu" && (
+          <SetupGuide
+            title="Feishu Bot Setup Guide (WebSocket Recommended)"
+            groups={FEISHU_SETUP_GROUPS}
+          />
+        )}
 
         {/* Connections Table */}
         <div className="card">

@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Hanwen-Jiang/openreins/internal/scope"
@@ -88,13 +92,126 @@ func (d agDaemon) call(ctx context.Context, method string, payload any, out any)
 	return nil
 }
 
+type agDBRow struct {
+	ConversationID string `json:"conversation_id"`
+	Title          string `json:"title"`
+	WorkspaceURIs  string `json:"workspace_uris"`
+	ParentID       string `json:"parent_conversation_id"`
+	NestingDepth   int    `json:"nesting_depth"`
+	Killed         int    `json:"killed"`
+}
+
+var (
+	agDBCacheMu    sync.RWMutex
+	agDBCachePath  string
+	agDBCacheMtime int64
+	agDBCacheRows  map[string]agDBRow
+	agPathExtract  = regexp.MustCompile(`(/mnt/[a-zA-Z]/[^\s"'` + "`" + `<>\\),;]+|/home/[^\s"'` + "`" + `<>\\),;]+|[A-Za-z]:[/\\][^\s"'` + "`" + `<>),;]+)`)
+)
+
+func loadAGSummariesDB(ctx context.Context, home string) map[string]agDBRow {
+	dbPath := filepath.Join(home, ".gemini", "antigravity", "conversation_summaries.db")
+	st, err := os.Stat(dbPath)
+	if err != nil {
+		return nil
+	}
+	mt := st.ModTime().UnixNano()
+	agDBCacheMu.RLock()
+	if agDBCachePath == dbPath && agDBCacheMtime == mt && agDBCacheRows != nil {
+		rows := agDBCacheRows
+		agDBCacheMu.RUnlock()
+		return rows
+	}
+	agDBCacheMu.RUnlock()
+
+	tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+
+	var raw []byte
+	if sqliteBin, err := exec.LookPath("sqlite3"); err == nil {
+		cmd := exec.CommandContext(tctx, sqliteBin, "-readonly", "-json", dbPath,
+			"SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth, CAST(killed AS INTEGER) AS killed FROM conversation_summaries")
+		cmd.Stdin = strings.NewReader("")
+		raw, _ = cmd.Output()
+	}
+	if len(raw) == 0 {
+		if pyBin, err := exec.LookPath("python3"); err == nil {
+			script := `import json, sqlite3, sys
+c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+rows = [{"conversation_id": r[0] or "", "title": r[1] or "", "workspace_uris": r[2] or "", "parent_conversation_id": r[3] or "", "nesting_depth": int(r[4] or 0), "killed": int(r[5] or 0)} for r in c.execute("SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth, killed FROM conversation_summaries")]
+print(json.dumps(rows))`
+			cmd := exec.CommandContext(tctx, pyBin, "-c", script, dbPath)
+			cmd.Stdin = strings.NewReader("")
+			raw, _ = cmd.Output()
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	var list []agDBRow
+	if json.Unmarshal(raw, &list) != nil {
+		return nil
+	}
+	out := make(map[string]agDBRow, len(list))
+	for _, r := range list {
+		if r.ConversationID != "" {
+			out[r.ConversationID] = r
+		}
+	}
+	agDBCacheMu.Lock()
+	agDBCachePath = dbPath
+	agDBCacheMtime = mt
+	agDBCacheRows = out
+	agDBCacheMu.Unlock()
+	return out
+}
+
+func decodeAGWorkspaceURIs(raw string, scopes *scope.Manager) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var uris []string
+	if json.Unmarshal([]byte(raw), &uris) != nil {
+		return ""
+	}
+	for _, u := range uris {
+		if n := normalizeWorkspaceURIOrPath(u, scopes); n != "" {
+			return n
+		}
+	}
+	return ""
+}
+
+func normalizeWorkspaceURIOrPath(raw string, scopes *scope.Manager) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "file://") {
+		s = strings.TrimPrefix(s, "file://")
+		if dec, err := url.PathUnescape(s); err == nil {
+			s = dec
+		}
+		// Handle file:///e:/foo -> e:/foo
+		if len(s) >= 3 && s[0] == '/' && ((s[1] >= 'a' && s[1] <= 'z') || (s[1] >= 'A' && s[1] <= 'Z')) && s[2] == ':' {
+			s = s[1:]
+		}
+	}
+	s = strings.TrimRight(s, `/\`)
+	if scopes != nil {
+		s = scopes.WinPathToHostFS(s)
+	}
+	return s
+}
+
 func (a *antigravityAdapter) ListSessions(ctx context.Context, scopes *scope.Manager, limit int) ([]SessionSummary, error) {
 	home := scopes.WSLHome
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
 	if limit <= 0 {
-		limit = 30
+		limit = 40
 	}
 	brainDir := filepath.Join(home, ".gemini", "antigravity", "brain")
 	entries, err := os.ReadDir(brainDir)
@@ -102,43 +219,12 @@ func (a *antigravityAdapter) ListSessions(ctx context.Context, scopes *scope.Man
 		return nil, nil
 	}
 
-	// Merge live run states if LS is running
-	liveStates := map[string]struct {
-		title string
-		state string
-	}{}
-	if dm, derr := discoverAGDaemon(home); derr == nil {
-		var lsOut struct {
-			Conversations []struct {
-				ID          string `json:"id"`
-				Annotations struct {
-					Title string `json:"title"`
-				} `json:"annotations"`
-				State struct {
-					Summary  string `json:"summary"`
-					RunState string `json:"runState"`
-				} `json:"state"`
-			} `json:"conversations"`
-		}
-		if dm.call(ctx, "ListConversations", map[string]any{"pageSize": 50, "includeArchived": false}, &lsOut) == nil {
-			for _, c := range lsOut.Conversations {
-				t := strings.TrimSpace(c.Annotations.Title)
-				if t == "" {
-					t = strings.TrimSpace(c.State.Summary)
-				}
-				st := "idle"
-				if c.State.RunState == "RUN_STATE_RUNNING" {
-					st = "running"
-				}
-				liveStates[c.ID] = struct {
-					title string
-					state string
-				}{title: t, state: st}
-			}
-		}
+	type cand struct {
+		cid   string
+		tpath string
+		mtime int64
 	}
-
-	var list []SessionSummary
+	var cands []cand
 	for _, de := range entries {
 		if !de.IsDir() || len(de.Name()) < 8 {
 			continue
@@ -149,32 +235,118 @@ func (a *antigravityAdapter) ListSessions(ctx context.Context, scopes *scope.Man
 		if serr != nil {
 			continue
 		}
+		cands = append(cands, cand{cid: cid, tpath: tpath, mtime: st.ModTime().Unix()})
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].mtime > cands[j].mtime })
+	// Only inspect top candidates so large history stays fast
+	if maxCand := limit*2 + 25; len(cands) > maxCand {
+		cands = cands[:maxCand]
+	}
+
+	dbRows := loadAGSummariesDB(ctx, home)
+
+	// Merge live run states if LS is running
+	liveStates := map[string]struct {
+		title      string
+		state      string
+		isSubagent bool
+	}{}
+	if dm, derr := discoverAGDaemon(home); derr == nil {
+		var lsOut struct {
+			Conversations []struct {
+				ID       string `json:"id"`
+				Metadata struct {
+					ParentConversationID string `json:"parentConversationId"`
+					RootConversationID   string `json:"rootConversationId"`
+				} `json:"metadata"`
+				Annotations struct {
+					Title string `json:"title"`
+				} `json:"annotations"`
+				State struct {
+					Summary  string `json:"summary"`
+					RunState string `json:"runState"`
+				} `json:"state"`
+			} `json:"conversations"`
+		}
+		if dm.call(ctx, "ListConversations", map[string]any{"pageSize": 80, "includeArchived": false}, &lsOut) == nil {
+			for _, c := range lsOut.Conversations {
+				t := strings.TrimSpace(c.Annotations.Title)
+				if t == "" {
+					t = strings.TrimSpace(c.State.Summary)
+				}
+				st := "idle"
+				if c.State.RunState == "RUN_STATE_RUNNING" {
+					st = "running"
+				}
+				isSub := c.Metadata.ParentConversationID != "" || (c.Metadata.RootConversationID != "" && c.Metadata.RootConversationID != c.ID)
+				liveStates[c.ID] = struct {
+					title      string
+					state      string
+					isSubagent bool
+				}{title: t, state: st, isSubagent: isSub}
+			}
+		}
+	}
+
+	var list []SessionSummary
+	for _, c := range cands {
+		dbRow, hasDB := dbRows[c.cid]
+		if hasDB && (dbRow.ParentID != "" || dbRow.NestingDepth > 0 || dbRow.Killed != 0) {
+			continue
+		}
+		ls, hasLS := liveStates[c.cid]
+		if hasLS && ls.isSubagent {
+			continue
+		}
+
 		title := ""
-		if ls, ok := liveStates[cid]; ok {
+		cwd := ""
+		if hasLS {
 			title = ls.title
 		}
-		if title == "" {
-			title = extractAGFirstPrompt(tpath)
+		if hasDB {
+			if title == "" {
+				title = strings.TrimSpace(dbRow.Title)
+			}
+			cwd = decodeAGWorkspaceURIs(dbRow.WorkspaceURIs, scopes)
 		}
-		if title == "" {
-			title = "Session " + cid[:8]
+
+		if title == "" || cwd == "" || !hasDB {
+			tTitle, tCWD, isSub := extractAGMetaFromTranscript(c.tpath, scopes)
+			if isSub {
+				continue
+			}
+			if title == "" {
+				title = tTitle
+			}
+			if cwd == "" {
+				cwd = tCWD
+			}
 		}
+
 		status := "idle"
-		if ls, ok := liveStates[cid]; ok {
+		if hasLS {
 			status = ls.state
 		}
+		// Skip empty 0-prompt shell sessions unless currently active
+		if strings.TrimSpace(title) == "" && status != "running" {
+			continue
+		}
+		if title == "" {
+			title = "Session " + c.cid[:8]
+		}
 		list = append(list, SessionSummary{
-			ID:        cid,
+			ID:        c.cid,
 			Harness:   "antigravity",
 			Scope:     scopes.DefaultScope(),
-			Title:     title,
+			Title:     truncateStr(strings.ReplaceAll(strings.TrimSpace(title), "\n", " "), 80),
+			CWD:       cwd,
 			Status:    status,
-			UpdatedAt: st.ModTime().Unix(),
+			UpdatedAt: c.mtime,
 		})
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
-	if len(list) > limit {
-		list = list[:limit]
+		if len(list) >= limit {
+			break
+		}
 	}
 	return list, nil
 }
@@ -236,14 +408,22 @@ func (a *antigravityAdapter) GetTranscript(ctx context.Context, scopes *scope.Ma
 					if !ok {
 						continue
 					}
-					argsBytes, _ := json.Marshal(m["arguments"])
+					toolName := strVal(m["name"])
+					if toolName == "update_focus" || toolName == "update_steps" {
+						continue
+					}
+					rawArgs := m["args"]
+					if rawArgs == nil {
+						rawArgs = m["arguments"]
+					}
+					toolArgs := formatAGToolArgs(rawArgs)
 					events = append(events, TranscriptEvent{
 						Index:      idx,
 						Kind:       "tool_call",
-						ToolName:   strVal(m["name"]),
+						ToolName:   toolName,
 						ToolID:     strVal(m["id"]),
 						ToolStatus: "success",
-						ToolArgs:   truncateStr(string(argsBytes), 600),
+						ToolArgs:   truncateStr(toolArgs, 900),
 						Timestamp:  ts,
 					})
 					idx++
@@ -368,24 +548,139 @@ func (a *antigravityAdapter) StartRun(
 	return convID, cancelFn, nil
 }
 
-func extractAGFirstPrompt(tpath string) string {
-	raw, err := os.ReadFile(tpath)
-	if err != nil {
+func formatAGToolArgs(raw any) string {
+	if raw == nil {
 		return ""
 	}
-	for _, ln := range strings.Split(string(raw), "\n") {
-		if strings.TrimSpace(ln) == "" {
+	if s, ok := raw.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	if m, ok := raw.(map[string]any); ok {
+		if len(m) == 0 {
+			return ""
+		}
+		cleaned := make(map[string]any, len(m))
+		for k, v := range m {
+			if vs, ok := v.(string); ok && len(vs) >= 2 && vs[0] == '"' && vs[len(vs)-1] == '"' {
+				var unq string
+				if json.Unmarshal([]byte(vs), &unq) == nil {
+					cleaned[k] = unq
+					continue
+				}
+			}
+			cleaned[k] = v
+		}
+		b, err := json.Marshal(cleaned)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+	b, err := json.Marshal(raw)
+	if err != nil || string(b) == "null" {
+		return ""
+	}
+	return string(b)
+}
+
+func extractAGMetaFromTranscript(tpath string, scopes *scope.Manager) (title, cwd string, isSubagent bool) {
+	f, err := os.Open(tpath)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 32*1024), 4*1024*1024)
+
+	firstIsSystem := false
+	hasUserInput := false
+	for i := 0; i < 40 && sc.Scan(); i++ {
+		var obj map[string]any
+		if json.Unmarshal(sc.Bytes(), &obj) != nil {
 			continue
 		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(ln), &obj) == nil && strVal(obj["type"]) == "USER_INPUT" {
-			return truncateStr(strings.ReplaceAll(extractUserRequestBody(strVal(obj["content"])), "\n", " "), 72)
+		tp := strVal(obj["type"])
+		if i == 0 && tp == "SYSTEM_MESSAGE" {
+			firstIsSystem = true
+		}
+		if tp == "USER_INPUT" {
+			hasUserInput = true
+			raw := strVal(obj["content"])
+			if title == "" {
+				body := extractUserRequestBody(raw)
+				if body != "" {
+					title = truncateStr(strings.ReplaceAll(body, "\n", " "), 80)
+				}
+			}
+			if cwd == "" {
+				cwd = extractAGPathHint(raw, scopes)
+			}
+		} else if tp == "PLANNER_RESPONSE" && cwd == "" {
+			if tcalls, ok := obj["tool_calls"].([]any); ok {
+				for _, tc := range tcalls {
+					if m, ok := tc.(map[string]any); ok {
+						args := formatAGToolArgs(m["args"])
+						if args == "" {
+							args = formatAGToolArgs(m["arguments"])
+						}
+						if p := extractAGPathHint(args, scopes); p != "" {
+							cwd = p
+							break
+						}
+					}
+				}
+			}
+		}
+		if hasUserInput && title != "" && cwd != "" {
+			break
+		}
+	}
+	if firstIsSystem && !hasUserInput {
+		isSubagent = true
+	}
+	return title, cwd, isSubagent
+}
+
+func extractAGPathHint(raw string, scopes *scope.Manager) string {
+	for _, m := range agPathExtract.FindAllString(raw, 8) {
+		m = strings.TrimRight(m, ".,:;)]}'\"")
+		if strings.Contains(m, "/.gemini/") || strings.Contains(m, "/.config/") || strings.Contains(m, "/.local/") {
+			continue
+		}
+		if scopes != nil {
+			m = scopes.WinPathToHostFS(m)
+		}
+		// Prefer project root or directory if path points to a file
+		if idx := strings.LastIndexAny(m, `/\`); idx > 0 {
+			// Check if last segment looks like a file with extension
+			base := m[idx+1:]
+			if strings.Contains(base, ".") && !strings.HasPrefix(base, ".") {
+				m = m[:idx]
+			}
+		}
+		if m != "" {
+			return m
 		}
 	}
 	return ""
 }
 
+func stripTagBlock(raw, openTag, closeTag string) string {
+	for {
+		i := strings.Index(raw, openTag)
+		if i < 0 {
+			return raw
+		}
+		j := strings.Index(raw[i+len(openTag):], closeTag)
+		if j < 0 {
+			return raw[:i]
+		}
+		raw = raw[:i] + raw[i+len(openTag)+j+len(closeTag):]
+	}
+}
+
 func extractUserRequestBody(raw string) string {
+	raw = stripTagBlock(raw, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>")
 	for _, tag := range []string{"USER_REQUEST", "USER_INSTRUCTION"} {
 		openTag := "<" + tag + ">"
 		closeTag := "</" + tag + ">"

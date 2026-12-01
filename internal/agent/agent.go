@@ -73,6 +73,11 @@ func NewDaemon(ctx context.Context, cfgStore *config.Store) *Daemon {
 			})
 		},
 	)
+	go func() {
+		ctx2, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = harness.ProbeAllCached(ctx2, sc, true)
+	}()
 	return d
 }
 
@@ -834,7 +839,11 @@ func (d *Daemon) dispatch(ctx context.Context, clientID, method string, params j
 		return d.telemetry.Snapshot(ctx), nil
 
 	case "harness.probe":
-		return map[string]any{"harnesses": harness.ProbeAll(ctx, d.scopes)}, nil
+		var p struct {
+			Refresh bool `json:"refresh"`
+		}
+		_ = decodeParams(params, &p)
+		return map[string]any{"harnesses": harness.ProbeAllCached(ctx, d.scopes, p.Refresh)}, nil
 	}
 
 	d.extraMu.RLock()

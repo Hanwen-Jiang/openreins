@@ -7,24 +7,70 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Hanwen-Jiang/openreins/internal/protocol"
 	"github.com/Hanwen-Jiang/openreins/internal/scope"
 )
 
-// ProbeAll discovers installed Tier-1 and Tier-2 AI coding harnesses across all host scopes.
+const (
+	probeCacheTTL  = 45 * time.Second
+	maxWalkEntries = 1500
+)
+
+var (
+	probeCacheMu sync.RWMutex
+	cachedProbes []protocol.HarnessProbe
+	cachedAt     time.Time
+)
+
+// ProbeAll discovers installed Tier-1 and Tier-2 AI coding harnesses across all host scopes (cached).
 func ProbeAll(ctx context.Context, scopes *scope.Manager) []protocol.HarnessProbe {
-	return []protocol.HarnessProbe{
-		probeAntigravity(scopes),
-		probeClaudeCode(ctx, scopes),
-		probeCodex(ctx, scopes),
-		probeDSH(scopes),
-		probeOpenCode(ctx, scopes),
-		probeCodeBuddy(ctx, scopes),
-		probeTrae(scopes),
-		probeQoder(scopes),
+	return ProbeAllCached(ctx, scopes, false)
+}
+
+// ProbeAllCached runs all 8 harness probes concurrently and caches the result for 45s unless forceRefresh is true.
+func ProbeAllCached(ctx context.Context, scopes *scope.Manager, forceRefresh bool) []protocol.HarnessProbe {
+	if !forceRefresh {
+		probeCacheMu.RLock()
+		if len(cachedProbes) > 0 && time.Since(cachedAt) < probeCacheTTL {
+			out := make([]protocol.HarnessProbe, len(cachedProbes))
+			copy(out, cachedProbes)
+			probeCacheMu.RUnlock()
+			return out
+		}
+		probeCacheMu.RUnlock()
 	}
+
+	out := make([]protocol.HarnessProbe, 8)
+	var wg sync.WaitGroup
+	fns := []func() protocol.HarnessProbe{
+		func() protocol.HarnessProbe { return probeAntigravity(scopes) },
+		func() protocol.HarnessProbe { return probeClaudeCode(ctx, scopes) },
+		func() protocol.HarnessProbe { return probeCodex(ctx, scopes) },
+		func() protocol.HarnessProbe { return probeDSH(scopes) },
+		func() protocol.HarnessProbe { return probeOpenCode(ctx, scopes) },
+		func() protocol.HarnessProbe { return probeCodeBuddy(ctx, scopes) },
+		func() protocol.HarnessProbe { return probeTrae(scopes) },
+		func() protocol.HarnessProbe { return probeQoder(scopes) },
+	}
+	for i, fn := range fns {
+		wg.Add(1)
+		go func(idx int, run func() protocol.HarnessProbe) {
+			defer wg.Done()
+			out[idx] = run()
+		}(i, fn)
+	}
+	wg.Wait()
+
+	probeCacheMu.Lock()
+	cachedProbes = make([]protocol.HarnessProbe, len(out))
+	copy(cachedProbes, out)
+	cachedAt = time.Now()
+	probeCacheMu.Unlock()
+
+	return out
 }
 
 func probeAntigravity(scopes *scope.Manager) protocol.HarnessProbe {
@@ -492,9 +538,14 @@ func countDirs(dir string) int {
 
 func countDirsPrefix(root, prefix string) int {
 	cnt := 0
+	visited := 0
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
+		}
+		visited++
+		if visited > maxWalkEntries {
+			return filepath.SkipAll
 		}
 		if d.IsDir() && strings.HasPrefix(d.Name(), prefix) {
 			cnt++
@@ -507,9 +558,14 @@ func countDirsPrefix(root, prefix string) int {
 
 func countMatchingFiles(root, suffix string) int {
 	cnt := 0
+	visited := 0
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
+		}
+		visited++
+		if visited > maxWalkEntries {
+			return filepath.SkipAll
 		}
 		if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), strings.ToLower(suffix)) {
 			cnt++

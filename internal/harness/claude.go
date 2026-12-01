@@ -74,18 +74,18 @@ func (c *claudeAdapter) ListSessions(ctx context.Context, scopes *scope.Manager,
 		})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
-	if len(files) > limit {
-		files = files[:limit]
+	if maxCand := limit*2 + 20; len(files) > maxCand {
+		files = files[:maxCand]
 	}
 
-	out := make([]SessionSummary, 0, len(files))
+	out := make([]SessionSummary, 0, minInt(limit, len(files)))
 	for _, f := range files {
 		sid, cwd, title := summarizeClaudeJSONL(f.path)
+		if title == "" {
+			continue
+		}
 		if sid == "" {
 			sid = strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
-		}
-		if title == "" {
-			title = "Claude " + sid[:minInt(8, len(sid))]
 		}
 		out = append(out, SessionSummary{
 			ID:        sid,
@@ -96,6 +96,9 @@ func (c *claudeAdapter) ListSessions(ctx context.Context, scopes *scope.Manager,
 			Status:    "idle",
 			UpdatedAt: f.mtime,
 		})
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -157,11 +160,16 @@ func ParseClaudeTranscriptFile(path string) ([]TranscriptEvent, error) {
 		}
 		if s, ok := msg["content"].(string); ok && strings.TrimSpace(s) != "" {
 			kind := "user"
+			clean := strings.TrimSpace(s)
 			if tp == "assistant" {
 				kind = "assistant_text"
+			} else {
+				clean = cleanClaudeUserText(clean)
 			}
-			events = append(events, TranscriptEvent{Index: idx, Kind: kind, Content: strings.TrimSpace(s), Timestamp: ts})
-			idx++
+			if clean != "" {
+				events = append(events, TranscriptEvent{Index: idx, Kind: kind, Content: clean, Timestamp: ts})
+				idx++
+			}
 			continue
 		}
 		blocks, _ := msg["content"].([]any)
@@ -176,9 +184,13 @@ func ParseClaudeTranscriptFile(path string) ([]TranscriptEvent, error) {
 					kind := "user"
 					if tp == "assistant" {
 						kind = "assistant_text"
+					} else {
+						txt = cleanClaudeUserText(txt)
 					}
-					events = append(events, TranscriptEvent{Index: idx, Kind: kind, Content: txt, Timestamp: ts})
-					idx++
+					if txt != "" {
+						events = append(events, TranscriptEvent{Index: idx, Kind: kind, Content: txt, Timestamp: ts})
+						idx++
+					}
 				}
 			case "tool_use":
 				argsBytes, _ := json.Marshal(bm["input"])
@@ -498,6 +510,20 @@ func (c *claudeAdapter) StartRun(
 	return sessID, cancel, nil
 }
 
+func cleanClaudeUserText(s string) string {
+	for _, tag := range []string{
+		"local-command-caveat",
+		"system-reminder",
+		"command-name",
+		"command-message",
+		"command-args",
+		"local-command-stdout",
+	} {
+		s = stripTagBlock(s, "<"+tag+">", "</"+tag+">")
+	}
+	return strings.TrimSpace(s)
+}
+
 func summarizeClaudeJSONL(path string) (sessionID, cwd, title string) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -506,7 +532,7 @@ func summarizeClaudeJSONL(path string) (sessionID, cwd, title string) {
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 32*1024), 4*1024*1024)
-	for i := 0; i < 40 && sc.Scan(); i++ {
+	for i := 0; i < 60 && sc.Scan(); i++ {
 		var obj map[string]any
 		if json.Unmarshal(sc.Bytes(), &obj) != nil {
 			continue
@@ -520,13 +546,15 @@ func summarizeClaudeJSONL(path string) (sessionID, cwd, title string) {
 		if title == "" && strVal(obj["type"]) == "user" {
 			if msg, ok := obj["message"].(map[string]any); ok {
 				if s, ok := msg["content"].(string); ok {
-					title = truncateStr(strings.ReplaceAll(strings.TrimSpace(s), "\n", " "), 72)
+					if cs := cleanClaudeUserText(s); cs != "" {
+						title = truncateStr(strings.ReplaceAll(cs, "\n", " "), 80)
+					}
 				} else if arr, ok := msg["content"].([]any); ok {
 					for _, blk := range arr {
 						if bm, ok := blk.(map[string]any); ok && strVal(bm["type"]) == "text" {
-							t := strings.TrimSpace(strVal(bm["text"]))
+							t := cleanClaudeUserText(strVal(bm["text"]))
 							if t != "" {
-								title = truncateStr(strings.ReplaceAll(t, "\n", " "), 72)
+								title = truncateStr(strings.ReplaceAll(t, "\n", " "), 80)
 								break
 							}
 						}

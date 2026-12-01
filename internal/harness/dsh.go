@@ -60,18 +60,18 @@ func (d *dshAdapter) ListSessions(ctx context.Context, scopes *scope.Manager, li
 		return nil
 	})
 	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
-	if len(files) > limit {
-		files = files[:limit]
+	if maxCand := limit*2 + 20; len(files) > maxCand {
+		files = files[:maxCand]
 	}
 
-	out := make([]SessionSummary, 0, len(files))
+	out := make([]SessionSummary, 0, minInt(limit, len(files)))
 	for _, f := range files {
 		sid, cwd, title := summarizeDSHZstd(f.path)
+		if title == "" {
+			continue
+		}
 		if sid == "" {
 			sid = strings.TrimPrefix(filepath.Base(filepath.Dir(f.path)), "session-")
-		}
-		if title == "" {
-			title = "DeepSeek " + sid[:minInt(8, len(sid))]
 		}
 		out = append(out, SessionSummary{
 			ID:        sid,
@@ -82,6 +82,9 @@ func (d *dshAdapter) ListSessions(ctx context.Context, scopes *scope.Manager, li
 			Status:    "idle",
 			UpdatedAt: f.mtime,
 		})
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -153,13 +156,17 @@ func ParseDSHZstdFile(path string) ([]TranscriptEvent, error) {
 			}
 		case "tool/call":
 			ab, _ := json.Marshal(data["arguments"])
+			argStr := string(ab)
+			if argStr == "null" {
+				argStr = ""
+			}
 			events = append(events, TranscriptEvent{
 				Index:      idx,
 				Kind:       "tool_call",
 				ToolName:   strVal(data["name"]),
 				ToolID:     strVal(data["callId"]),
 				ToolStatus: "success",
-				ToolArgs:   truncateStr(string(ab), 600),
+				ToolArgs:   truncateStr(argStr, 600),
 				Timestamp:  ts,
 			})
 			idx++
@@ -316,6 +323,9 @@ func summarizeDSHZstd(path string) (sessionID, cwd, title string) {
 		}
 		tp := strVal(obj["type"])
 		if tp == "session" {
+			if strVal(obj["parentSessionId"]) != "" {
+				return "", "", ""
+			}
 			sessionID = strVal(obj["id"])
 			cwd = strVal(obj["cwd"])
 		}
@@ -323,11 +333,14 @@ func summarizeDSHZstd(path string) (sessionID, cwd, title string) {
 		if data == nil {
 			continue
 		}
+		if strVal(data["parentSessionId"]) != "" {
+			return "", "", ""
+		}
 		if tp == "session/title" && strVal(data["title"]) != "" {
 			title = strVal(data["title"])
 		} else if tp == "user/message" && title == "" {
 			if txt := extractDSHContent(data["content"]); txt != "" {
-				title = truncateStr(strings.ReplaceAll(txt, "\n", " "), 72)
+				title = truncateStr(strings.ReplaceAll(txt, "\n", " "), 80)
 			}
 		}
 		if sessionID != "" && cwd != "" && title != "" {

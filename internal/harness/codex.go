@@ -74,18 +74,18 @@ func (c *codexAdapter) ListSessions(ctx context.Context, scopes *scope.Manager, 
 		})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
-	if len(files) > limit {
-		files = files[:limit]
+	if maxCand := limit*2 + 25; len(files) > maxCand {
+		files = files[:maxCand]
 	}
 
-	out := make([]SessionSummary, 0, len(files))
+	out := make([]SessionSummary, 0, minInt(limit, len(files)))
 	for _, f := range files {
-		sid, cwd, title := summarizeCodexRollout(f.path)
+		sid, cwd, title, skip := summarizeCodexRollout(f.path)
+		if skip || title == "" {
+			continue
+		}
 		if sid == "" {
 			sid = strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
-		}
-		if title == "" {
-			title = "Codex " + sid[:minInt(8, len(sid))]
 		}
 		out = append(out, SessionSummary{
 			ID:        sid,
@@ -96,6 +96,9 @@ func (c *codexAdapter) ListSessions(ctx context.Context, scopes *scope.Manager, 
 			Status:    "idle",
 			UpdatedAt: f.mtime,
 		})
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -157,6 +160,9 @@ func ParseCodexRolloutFile(path string) ([]TranscriptEvent, error) {
 				continue
 			}
 			txt := extractCodexContentText(pl["content"])
+			if role == "user" {
+				txt = cleanCodexUserMessage(txt)
+			}
 			if txt == "" {
 				continue
 			}
@@ -542,15 +548,46 @@ func (c *codexAdapter) startExecJSONRun(
 	return sessID, cancel, nil
 }
 
-func summarizeCodexRollout(path string) (sessionID, cwd, title string) {
+func cleanCodexUserMessage(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip known XML/HTML-like harness injection tags
+	for _, tag := range []string{
+		"INSTRUCTIONS",
+		"environment_context",
+		"permissions instructions",
+		"external_codex_apps_open_page",
+		"external_codex_apps_close_page",
+		"external_codex_apps",
+		"collaboration_mode",
+		"app-context",
+		"subagent_notification",
+		"turn_aborted",
+	} {
+		s = stripTagBlock(s, "<"+tag+">", "</"+tag+">")
+	}
+	// Also strip `# AGENTS.md instructions for ...` leading header lines
+	if strings.HasPrefix(s, "# AGENTS.md instructions") {
+		if idx := strings.Index(s, "\n"); idx >= 0 {
+			s = strings.TrimSpace(s[idx+1:])
+		} else {
+			return ""
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func summarizeCodexRollout(path string) (sessionID, cwd, title string, skip bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", "", ""
+		return "", "", "", true
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 32*1024), 8*1024*1024)
-	for i := 0; i < 60 && sc.Scan(); i++ {
+	for i := 0; i < 120 && sc.Scan(); i++ {
 		var obj map[string]any
 		if json.Unmarshal(sc.Bytes(), &obj) != nil {
 			continue
@@ -561,6 +598,11 @@ func summarizeCodexRollout(path string) (sessionID, cwd, title string) {
 			continue
 		}
 		if tp == "session_meta" {
+			if srcMap, ok := pl["source"].(map[string]any); ok {
+				if _, isSub := srcMap["subagent"]; isSub {
+					return "", "", "", true
+				}
+			}
 			if sessionID == "" {
 				sessionID = firstNonEmpty(strVal(pl["session_id"]), strVal(pl["id"]))
 			}
@@ -569,16 +611,19 @@ func summarizeCodexRollout(path string) (sessionID, cwd, title string) {
 			}
 		}
 		if tp == "response_item" && strVal(pl["type"]) == "message" && strVal(pl["role"]) == "user" && title == "" {
-			txt := extractCodexContentText(pl["content"])
+			txt := cleanCodexUserMessage(extractCodexContentText(pl["content"]))
 			if txt != "" {
-				title = truncateStr(strings.ReplaceAll(txt, "\n", " "), 72)
+				title = truncateStr(strings.ReplaceAll(txt, "\n", " "), 80)
 			}
 		}
 		if sessionID != "" && cwd != "" && title != "" {
 			break
 		}
 	}
-	return sessionID, cwd, title
+	if title == "" {
+		skip = true
+	}
+	return sessionID, cwd, title, skip
 }
 
 func extractCodexContentText(v any) string {

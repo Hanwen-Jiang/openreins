@@ -159,7 +159,7 @@ func (c *codeBuddyAdapter) Tier() int  { return 2 }
 
 func (c *codeBuddyAdapter) ListSessions(ctx context.Context, scopes *scope.Manager, limit int) ([]SessionSummary, error) {
 	if limit <= 0 {
-		limit = 20
+		limit = 30
 	}
 	var roots []struct {
 		scope string
@@ -177,33 +177,49 @@ func (c *codeBuddyAdapter) ListSessions(ctx context.Context, scopes *scope.Manag
 			dir   string
 		}{"windows", filepath.Join(scopes.WinUserWSLPath, ".codebuddy", "projects")})
 	}
-	var out []SessionSummary
+	type cand struct {
+		scope string
+		path  string
+		mtime int64
+	}
+	var cands []cand
 	for _, r := range roots {
 		_ = filepath.WalkDir(r.dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
 				return nil
 			}
-			sid, cwd, title := summarizeClaudeJSONL(p)
-			if sid == "" {
-				sid = strings.TrimSuffix(d.Name(), ".jsonl")
+			if info, ierr := d.Info(); ierr == nil {
+				cands = append(cands, cand{scope: r.scope, path: p, mtime: info.ModTime().Unix()})
 			}
-			if title == "" {
-				title = "WorkBuddy " + sid[:minInt(8, len(sid))]
-			}
-			info, _ := d.Info()
-			var mt int64
-			if info != nil {
-				mt = info.ModTime().Unix()
-			}
-			out = append(out, SessionSummary{
-				ID: sid, Harness: "codebuddy", Scope: r.scope, Title: title, CWD: cwd, Status: "idle", UpdatedAt: mt,
-			})
 			return nil
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
-	if len(out) > limit {
-		out = out[:limit]
+	sort.Slice(cands, func(i, j int) bool { return cands[i].mtime > cands[j].mtime })
+	if maxCand := limit*2 + 20; len(cands) > maxCand {
+		cands = cands[:maxCand]
+	}
+
+	out := make([]SessionSummary, 0, minInt(limit, len(cands)))
+	for _, f := range cands {
+		sid, cwd, title := summarizeCodeBuddyJSONL(f.path)
+		if title == "" {
+			continue
+		}
+		if sid == "" {
+			sid = strings.TrimSuffix(filepath.Base(f.path), ".jsonl")
+		}
+		out = append(out, SessionSummary{
+			ID:        sid,
+			Harness:   "codebuddy",
+			Scope:     f.scope,
+			Title:     title,
+			CWD:       cwd,
+			Status:    "idle",
+			UpdatedAt: f.mtime,
+		})
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -227,10 +243,164 @@ func (c *codeBuddyAdapter) GetTranscript(ctx context.Context, scopes *scope.Mana
 			return nil
 		})
 		if found != "" {
-			return ParseClaudeTranscriptFile(found)
+			return ParseCodeBuddyTranscriptFile(found)
 		}
 	}
 	return nil, fmt.Errorf("codebuddy session %s not found", sessionID)
+}
+
+func extractCodeBuddyContent(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case []any:
+		var parts []string
+		for _, blk := range t {
+			if m, ok := blk.(map[string]any); ok {
+				tp := strVal(m["type"])
+				if tp == "" || tp == "input_text" || tp == "output_text" || tp == "text" {
+					if txt := strings.TrimSpace(strVal(m["text"])); txt != "" {
+						parts = append(parts, txt)
+					}
+				}
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n"))
+	}
+	return ""
+}
+
+func stripCodeBuddyDSML(s string) string {
+	s = stripTagBlock(s, "<｜DSML｜", "</｜DSML｜function_calls>")
+	s = stripTagBlock(s, "<｜｜DSML｜｜", "</｜｜DSML｜｜function_calls>")
+	s = stripTagBlock(s, "<|DSML|", "</|DSML|function_calls>")
+	if idx := strings.Index(s, "<｜｜DSML｜｜"); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.Index(s, "<｜DSML｜"); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.Index(s, "<|DSML|"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+func summarizeCodeBuddyJSONL(path string) (sessionID, cwd, title string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", ""
+	}
+	defer f.Close()
+	sessionID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 32*1024), 4*1024*1024)
+	for i := 0; i < 60 && sc.Scan(); i++ {
+		var obj map[string]any
+		if json.Unmarshal(sc.Bytes(), &obj) != nil {
+			continue
+		}
+		if cwd == "" {
+			cwd = strVal(obj["cwd"])
+		}
+		if strVal(obj["type"]) == "message" && strVal(obj["role"]) == "user" && title == "" {
+			txt := extractCodeBuddyContent(obj["content"])
+			if txt == "" {
+				if msg, ok := obj["message"].(map[string]any); ok {
+					txt = extractCodeBuddyContent(msg["content"])
+				}
+			}
+			if txt != "" {
+				title = truncateStr(strings.ReplaceAll(txt, "\n", " "), 80)
+			}
+		}
+		if cwd != "" && title != "" {
+			break
+		}
+	}
+	return sessionID, cwd, title
+}
+
+// ParseCodeBuddyTranscriptFile parses a WorkBuddy (.codebuddy) JSONL transcript into TranscriptEvents.
+func ParseCodeBuddyTranscriptFile(path string) ([]TranscriptEvent, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+
+	var events []TranscriptEvent
+	idx := 0
+	for sc.Scan() {
+		var obj map[string]any
+		if json.Unmarshal(sc.Bytes(), &obj) != nil {
+			continue
+		}
+		ts := parseTimestampUnix(strVal(obj["timestamp"]))
+		switch strVal(obj["type"]) {
+		case "message":
+			role := strVal(obj["role"])
+			rawContent := obj["content"]
+			if rawContent == nil {
+				if msg, ok := obj["message"].(map[string]any); ok {
+					rawContent = msg["content"]
+					if role == "" {
+						role = strVal(msg["role"])
+					}
+				}
+			}
+			txt := extractCodeBuddyContent(rawContent)
+			if role == "assistant" {
+				txt = stripCodeBuddyDSML(txt)
+			}
+			if txt == "" {
+				continue
+			}
+			kind := "user"
+			if role == "assistant" {
+				kind = "assistant_text"
+			}
+			events = append(events, TranscriptEvent{Index: idx, Kind: kind, Content: txt, Timestamp: ts})
+			idx++
+		case "function_call":
+			var argStr string
+			if s, ok := obj["arguments"].(string); ok {
+				argStr = s
+			} else if obj["arguments"] != nil {
+				ab, _ := json.Marshal(obj["arguments"])
+				argStr = string(ab)
+			}
+			if argStr == "null" {
+				argStr = ""
+			}
+			events = append(events, TranscriptEvent{
+				Index:      idx,
+				Kind:       "tool_call",
+				ToolName:   strVal(obj["name"]),
+				ToolID:     strVal(obj["callId"]),
+				ToolStatus: "success",
+				ToolArgs:   truncateStr(argStr, 600),
+				Timestamp:  ts,
+			})
+			idx++
+		case "function_call_output":
+			if outTxt := strings.TrimSpace(strVal(obj["output"])); outTxt != "" {
+				events = append(events, TranscriptEvent{
+					Index:      idx,
+					Kind:       "tool_call",
+					ToolName:   "tool_result",
+					ToolID:     strVal(obj["callId"]),
+					ToolStatus: "success",
+					ToolOutput: truncateStr(outTxt, 800),
+					Timestamp:  ts,
+				})
+				idx++
+			}
+		}
+	}
+	return events, nil
 }
 
 func (c *codeBuddyAdapter) StartRun(

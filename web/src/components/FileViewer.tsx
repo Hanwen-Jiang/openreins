@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Download, FileCode2, Lock, Save, ShieldAlert } from "lucide-react";
 import type { HostRPCClient } from "../lib/rpc";
 import type { ReadResult } from "../types";
+import { MarkdownContent } from "../lib/markdown";
 import { formatBytes } from "./CommandPalette";
 
 interface Props {
@@ -198,7 +199,9 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
             </div>
           </div>
         ) : file.kind === "markdown" && viewMode === "primary" ? (
-          <div className="md-body" dangerouslySetInnerHTML={{ __html: renderSimpleMarkdown(draft) }} />
+          <div style={{ maxWidth: 820, margin: "0 auto", padding: "22px 28px" }}>
+            <MarkdownContent content={draft} />
+          </div>
         ) : parsedTable && viewMode === "primary" ? (
           <div style={{ overflow: "auto", height: "100%" }}>
             <table className="data-table tabular">
@@ -284,45 +287,4 @@ function parseDelimited(text: string, sep: string) {
   const headers = splitRow(lines[0]);
   const rows = lines.slice(1).map(splitRow);
   return { headers, rows };
-}
-
-function escapeHTML(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function renderSimpleMarkdown(md: string): string {
-  const lines = md.replace(/\r\n/g, "\n").split("\n");
-  const out: string[] = [];
-  let inCode = false;
-  let codeBuf: string[] = [];
-  for (const raw of lines) {
-    if (raw.trim().startsWith("```")) {
-      if (inCode) {
-        out.push(`<pre><code>${escapeHTML(codeBuf.join("\n"))}</code></pre>`);
-        codeBuf = [];
-        inCode = false;
-      } else {
-        inCode = true;
-      }
-      continue;
-    }
-    if (inCode) {
-      codeBuf.push(raw);
-      continue;
-    }
-    const esc = escapeHTML(raw)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    if (raw.startsWith("### ")) out.push(`<h3>${esc.slice(4)}</h3>`);
-    else if (raw.startsWith("## ")) out.push(`<h2>${esc.slice(3)}</h2>`);
-    else if (raw.startsWith("# ")) out.push(`<h1>${esc.slice(2)}</h1>`);
-    else if (raw.startsWith("- ") || raw.startsWith("* ")) out.push(`<div>• ${esc.slice(2)}</div>`);
-    else if (raw.startsWith("> ")) out.push(`<blockquote style="border-left:3px solid var(--accent);padding-left:10px;margin:6px 0;color:var(--text-2)">${esc.slice(2)}</blockquote>`);
-    else if (raw.trim() === "") out.push("<br/>");
-    else out.push(`<p style="margin:6px 0">${esc}</p>`);
-  }
-  if (inCode) {
-    out.push(`<pre><code>${escapeHTML(codeBuf.join("\n"))}</code></pre>`);
-  }
-  return out.join("\n");
 }

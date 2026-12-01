@@ -278,3 +278,25 @@ func TestCodeBuddyJSONLParsing(t *testing.T) {
 		t.Fatalf("unexpected CodeBuddy events: %+v", evs)
 	}
 }
+
+func TestBuildCatalogsAndAttachmentStaging(t *testing.T) {
+	sc := &scope.Manager{HostOS: "linux", WSLHome: t.TempDir()}
+	cats := BuildCatalogs(sc)
+	if len(cats) < 4 {
+		t.Fatalf("expected catalogs for core harnesses, got %d", len(cats))
+	}
+	if got := ResolveAntigravityModelID("orchestrator:gemini-4-carbon", "high"); got != "gemini-4-carbon-high" {
+		t.Fatalf("ResolveAntigravityModelID orchestrator failed: got %q", got)
+	}
+	if got := ResolveAntigravityModelID("gemini-4-hydrogen", "xhigh"); got != "gemini-4-hydrogen-tiered-xhigh" {
+		t.Fatalf("ResolveAntigravityModelID hydrogen failed: got %q", got)
+	}
+
+	staged := stageRunAttachments("run_test1", "wsl", sc, []PromptAttachment{
+		{Name: "shot.png", MimeType: "image/png", DataB64: "data:image/png;base64,iVBORw0KGgo="},
+		{Name: "main.go", RelPath: "cmd/reins/main.go"},
+	})
+	if len(staged) != 2 || !strings.Contains(staged[0], "shot.png") || !strings.Contains(staged[1], "@cmd/reins/main.go") {
+		t.Fatalf("unexpected staged attachment output: %+v", staged)
+	}
+}

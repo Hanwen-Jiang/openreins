@@ -459,11 +459,10 @@ func (a *antigravityAdapter) StartRun(
 	prompt := req.Prompt
 	if readOnly {
 		prompt = "[READ-ONLY WORKSPACE: Do NOT modify files in this directory.]\n\n" + prompt
+	} else if req.PermissionMode == "request_review" {
+		prompt = "[PERMISSION MODE: Request review before running commands.]\n\n" + prompt
 	}
-	model := req.Model
-	if model == "" {
-		model = "pro"
-	}
+	model := ResolveAntigravityModelID(req.Model, req.Effort)
 
 	convID := strings.TrimSpace(req.SessionID)
 	baselineIdx := 0

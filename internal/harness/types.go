@@ -34,17 +34,27 @@ type TranscriptEvent struct {
 	Timestamp  int64  `json:"timestamp,omitempty"`
 }
 
+// PromptAttachment represents an uploaded file/image or workspace @mention attached to a run.
+type PromptAttachment struct {
+	Name     string `json:"name"`
+	MimeType string `json:"mime_type,omitempty"`
+	DataB64  string `json:"data_b64,omitempty"`
+	RelPath  string `json:"rel_path,omitempty"`
+}
+
 // RunRequest starts or continues a harness session.
 type RunRequest struct {
-	RunID          string `json:"run_id,omitempty"`
-	Harness        string `json:"harness"`
-	Scope          string `json:"scope,omitempty"`
-	RootID         string `json:"root_id,omitempty"`
-	SubPath        string `json:"sub_path,omitempty"`
-	SessionID      string `json:"session_id,omitempty"`
-	Prompt         string `json:"prompt"`
-	Model          string `json:"model,omitempty"`
-	PermissionMode string `json:"permission_mode,omitempty"` // "hitl" | "auto" | "plan"
+	RunID          string             `json:"run_id,omitempty"`
+	Harness        string             `json:"harness"`
+	Scope          string             `json:"scope,omitempty"`
+	RootID         string             `json:"root_id,omitempty"`
+	SubPath        string             `json:"sub_path,omitempty"`
+	SessionID      string             `json:"session_id,omitempty"`
+	Prompt         string             `json:"prompt"`
+	Model          string             `json:"model,omitempty"`
+	Effort         string             `json:"effort,omitempty"`
+	PermissionMode string             `json:"permission_mode,omitempty"`
+	Attachments    []PromptAttachment `json:"attachments,omitempty"`
 }
 
 // HandoffRequest transfers context and git diff from one harness session to another.

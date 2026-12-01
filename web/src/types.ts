@@ -187,3 +187,46 @@ export interface LiveHarnessEvent {
   status?: string;
   event: TranscriptEvent;
 }
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  badge?: string;
+  default_effort?: string;
+  efforts?: string[];
+  submodels?: ModelOption[];
+}
+
+export interface PermissionOption {
+  id: string;
+  label: string;
+  description: string;
+  badge?: string;
+  icon: "eye" | "lock" | "shield" | "shield-alert" | string;
+}
+
+export interface SlashAction {
+  command: string;
+  label: string;
+  description: string;
+}
+
+export interface HarnessCatalog {
+  harness: string;
+  models: ModelOption[];
+  default_model: string;
+  default_effort?: string;
+  permissions: PermissionOption[];
+  default_permission: string;
+  actions: SlashAction[];
+  locked_scope?: string;
+}
+
+export interface PromptAttachment {
+  id: string;
+  name: string;
+  mime_type?: string;
+  data_b64?: string;
+  preview_url?: string;
+  rel_path?: string;
+}

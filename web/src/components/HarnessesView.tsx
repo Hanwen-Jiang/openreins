@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowRightLeft,
   Bot,
@@ -8,22 +8,23 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Send,
   Square,
 } from "lucide-react";
 import type { HostRPCClient } from "../lib/rpc";
 import type {
   ActiveRun,
+  HarnessCatalog,
   HarnessProbe,
   HostInfo,
   LiveHarnessEvent,
+  PromptAttachment,
   SessionSummary,
   TranscriptEvent,
   WorkspaceRoot,
 } from "../types";
+import { AgentComposer } from "./AgentComposer";
 import { SessionThread } from "./SessionThread";
 import { HandoffModal } from "./HandoffModal";
-import { ModelPicker, type ModelEffort, type PickerModel } from "./ui/model-picker-clean";
 import { SegmentedControl } from "./ui/segmented-control-clean";
 import { Skeleton } from "./ui/shimmer-loader";
 
@@ -45,38 +46,6 @@ const HARNESS_LABELS: Record<string, string> = {
 
 const HARNESS_ORDER = ["antigravity", "claude-code", "codex", "dsh", "codebuddy", "opencode", "trae", "qoder"];
 
-const HARNESS_MODELS: Record<string, PickerModel[]> = {
-  antigravity: [
-    { id: "pro", name: "Pro", description: "Deep reasoning & code", speed: 3, quality: 5, cost: 4, latencyMs: 1500 },
-    { id: "flash", name: "Flash", description: "Fast everyday work", speed: 5, quality: 4, cost: 2, latencyMs: 650 },
-    { id: "flash_lite", name: "Flash Lite", description: "Quick checks", speed: 5, quality: 3, cost: 1, latencyMs: 320 },
-  ],
-  "claude-code": [
-    { id: "", name: "Auto", description: "Default profile model" },
-    { id: "claude-opus-4-6", name: "Claude Opus 4.6", description: "Hardest architecture", speed: 2, quality: 5, cost: 5, latencyMs: 2100, pricePerM: 25 },
-    { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", description: "Balanced coding", speed: 4, quality: 4, cost: 3, latencyMs: 900, pricePerM: 15 },
-    { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", description: "Fast & light", speed: 5, quality: 3, cost: 1, latencyMs: 400, pricePerM: 4 },
-  ],
-  codex: [
-    { id: "", name: "Auto", description: "Default Codex profile" },
-    { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", description: "Flagship coding agent", speed: 3, quality: 5, cost: 4, latencyMs: 1400, pricePerM: 14 },
-    { id: "o3", name: "o3", description: "Deep reasoning", speed: 2, quality: 5, cost: 5, latencyMs: 2300, pricePerM: 20 },
-    { id: "o4-mini", name: "o4-mini", description: "Fast reasoning", speed: 5, quality: 4, cost: 2, latencyMs: 600, pricePerM: 4.4 },
-  ],
-  dsh: [
-    { id: "", name: "Auto", description: "Default runtime model" },
-    { id: "deepseek-reasoner", name: "DeepSeek Reasoner", description: "Deep thinking", speed: 3, quality: 5, cost: 2, latencyMs: 1500, pricePerM: 2.2 },
-    { id: "deepseek-chat", name: "DeepSeek Chat", description: "Fast daily coding", speed: 5, quality: 4, cost: 1, latencyMs: 550, pricePerM: 1.1 },
-  ],
-  opencode: [
-    { id: "", name: "Auto", description: "Configured provider" },
-    { id: "anthropic/claude-sonnet-4-6", name: "Sonnet 4.6", description: "Balanced coding", speed: 4, quality: 4, cost: 3 },
-    { id: "openai/gpt-5.3-codex", name: "GPT-5.3 Codex", description: "Code agent", speed: 3, quality: 5, cost: 4 },
-  ],
-};
-
-const FALLBACK_MODELS: PickerModel[] = [{ id: "", name: "Auto", description: "Default harness model" }];
-
 interface WorkspaceGroup {
   key: string;
   label: string;
@@ -96,6 +65,7 @@ interface HarnessGroup {
 
 export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
   const [probes, setProbes] = useState<HarnessProbe[]>([]);
+  const [catalogs, setCatalogs] = useState<HarnessCatalog[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [runs, setRuns] = useState<Record<string, ActiveRun>>({});
 
@@ -112,20 +82,13 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
   const [selectedRunId, setSelectedRunId] = useState<string>("");
   const [transcript, setTranscript] = useState<TranscriptEvent[]>([]);
 
-  // Composer state
+  // Composer target state
   const [harness, setHarness] = useState("antigravity");
   const [scope, setScope] = useState(hostInfo?.scopes[0]?.name || "wsl");
   const [rootId, setRootId] = useState(hostInfo?.roots[0]?.id || "");
-  const [model, setModel] = useState("pro");
-  const [thinking, setThinking] = useState(false);
-  const [effort, setEffort] = useState<ModelEffort>("medium");
-  const [permMode, setPermMode] = useState<"hitl" | "plan" | "auto">("hitl");
-  const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState("");
   const [handoffOpen, setHandoffOpen] = useState(false);
-
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     if (hostInfo?.scopes?.length && !hostInfo.scopes.some((s) => s.name === scope)) {
@@ -146,6 +109,11 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
       .then((sRes) => setSessions(sRes.sessions || []))
       .catch((ex: any) => setErr(ex.message || "Failed to list sessions"))
       .finally(() => setSessionsLoading(false));
+
+    rpc
+      .call<{ catalogs: HarnessCatalog[] }>("harness.catalog", {})
+      .then((cRes) => setCatalogs(cRes.catalogs || []))
+      .catch(() => {});
 
     rpc
       .call<{ runs: ActiveRun[] }>("harness.active_runs", {})
@@ -199,9 +167,9 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
 
   const changeHarness = (nextH: string) => {
     setHarness(nextH);
-    const list = HARNESS_MODELS[nextH] || FALLBACK_MODELS;
-    if (!list.some((m) => m.id === model)) {
-      setModel(list[0]?.id ?? "");
+    const cat = catalogs.find((c) => c.harness === nextH);
+    if (cat?.locked_scope) {
+      setScope(cat.locked_scope);
     }
   };
 
@@ -239,29 +207,35 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
     if (sampleScope) setScope(sampleScope);
     const matchedRoot = matchRootForCWD(wsRawCwd, hostInfo?.roots || []);
     if (matchedRoot) setRootId(matchedRoot.id);
-    window.setTimeout(() => textareaRef.current?.focus(), 0);
   };
 
-  const startNewRun = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!rpc || !prompt.trim() || submitting) return;
+  const submitComposerRun = async (payload: {
+    prompt: string;
+    model: string;
+    effort: string;
+    permissionMode: string;
+    attachments: PromptAttachment[];
+  }) => {
+    if (!rpc) return;
     setErr("");
     setSubmitting(true);
     try {
-      let chosenModel = model.trim();
-      if (harness === "claude-code" && thinking && !chosenModel) {
-        chosenModel = "claude-sonnet-4-6";
-      }
       const res = await rpc.call<{ run: ActiveRun }>("harness.run", {
         harness,
         scope,
         root_id: rootId,
         session_id: selectedSession?.harness === harness ? selectedSession.id : "",
-        prompt: prompt.trim(),
-        model: chosenModel,
-        permission_mode: permMode,
+        prompt: payload.prompt,
+        model: payload.model,
+        effort: payload.effort,
+        permission_mode: payload.permissionMode,
+        attachments: payload.attachments.map((a) => ({
+          name: a.name,
+          mime_type: a.mime_type,
+          data_b64: a.data_b64,
+          rel_path: a.rel_path,
+        })),
       });
-      setPrompt("");
       setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
       setSelectedRunId(res.run.run_id);
       setSelectedSession(null);
@@ -367,8 +341,6 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
     });
   }, [queryFiltered, scopeFilter, probes]);
 
-  const currentModels = HARNESS_MODELS[harness] || FALLBACK_MODELS;
-  const activeRootObj = (hostInfo?.roots || []).find((r) => r.id === rootId);
   const selectedWs = selectedSession ? normalizeWorkspace(selectedSession.cwd) : null;
 
   return (
@@ -391,7 +363,6 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
                   setSelectedRunId("");
                   setSelectedSession(null);
                   setTranscript([]);
-                  window.setTimeout(() => textareaRef.current?.focus(), 0);
                 }}
               >
                 <Plus size={12} /> New
@@ -724,115 +695,25 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
           )}
         </div>
 
-        {/* AffectUI-styled Composer with ModelPicker & SegmentedControl */}
-        <form onSubmit={startNewRun} className="composer-region">
-          <div className="composer-shell">
-            <textarea
-              ref={textareaRef}
-              className="composer-textarea"
-              rows={2}
-              placeholder={
-                selectedSession
-                  ? `Continue ${HARNESS_LABELS[selectedSession.harness] || selectedSession.harness} session ${selectedSession.id.slice(0, 8)}…`
-                  : `Ask ${HARNESS_LABELS[harness] || harness}${activeRootObj ? ` in ${activeRootObj.name}` : ""}…`
-              }
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  startNewRun(e);
-                }
-              }}
-            />
-
-            <div className="composer-toolbar">
-              <div className="composer-controls">
-                <select
-                  aria-label="Harness"
-                  className="select mono"
-                  value={harness}
-                  onChange={(e) => changeHarness(e.target.value)}
-                  style={{ fontSize: 12 }}
-                >
-                  {(probes.length > 0
-                    ? probes
-                    : HARNESS_ORDER.map((id) => ({ id, name: HARNESS_LABELS[id] || id }))
-                  ).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  aria-label="Execution scope"
-                  className="select mono"
-                  value={scope}
-                  onChange={(e) => setScope(e.target.value)}
-                  style={{ fontSize: 12 }}
-                >
-                  {(hostInfo?.scopes || [{ name: "wsl" }]).map((s) => (
-                    <option key={s.name} value={s.name}>
-                      [{s.name}]
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  aria-label="Workspace root"
-                  className="select mono"
-                  value={rootId}
-                  onChange={(e) => setRootId(e.target.value)}
-                  style={{ fontSize: 12, maxWidth: 190 }}
-                >
-                  {(hostInfo?.roots || []).map((r) => (
-                    <option key={r.id} value={r.id}>
-                      [{r.mode.toUpperCase()}] {r.name}
-                    </option>
-                  ))}
-                </select>
-
-                <ModelPicker
-                  key={harness}
-                  models={currentModels}
-                  value={model}
-                  onChange={setModel}
-                  thinking={thinking}
-                  onThinkingChange={setThinking}
-                  effort={effort}
-                  onEffortChange={setEffort}
-                  side="top"
-                  align="start"
-                />
-              </div>
-
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <SegmentedControl
-                  aria-label="Permission mode"
-                  size="sm"
-                  value={permMode}
-                  onChange={(v) => setPermMode(v as "plan" | "hitl" | "auto")}
-                  options={[
-                    { value: "plan", label: "Plan" },
-                    { value: "hitl", label: "HITL" },
-                    { value: "auto", label: "Auto" },
-                  ]}
-                />
-
-                <button
-                  className="composer-send"
-                  type="submit"
-                  aria-label="Run prompt"
-                  title="Send (Enter)"
-                  disabled={!prompt.trim() || submitting}
-                >
-                  <Send size={14} />
-                </button>
-              </div>
-            </div>
-          </div>
-        </form>
+        {/* Tailored Per-Agent Composer */}
+        <AgentComposer
+          rpc={rpc}
+          catalogs={catalogs}
+          probes={probes}
+          harness={harness}
+          scope={scope}
+          rootId={rootId}
+          scopes={hostInfo?.scopes || [{ name: "wsl", os: "linux", shell: "/bin/bash", home_dir: "", available: true, display_name: "WSL" }]}
+          roots={hostInfo?.roots || []}
+          selectedSession={selectedSession}
+          isRunning={isActiveRunning}
+          submitting={submitting}
+          onChangeHarness={changeHarness}
+          onChangeScope={setScope}
+          onChangeRoot={setRootId}
+          onSubmitRun={submitComposerRun}
+          onCancelRun={() => activeRun && cancelRun(activeRun.run_id)}
+        />
       </div>
 
       <HandoffModal

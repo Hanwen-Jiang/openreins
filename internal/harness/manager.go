@@ -2,8 +2,11 @@ package harness
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -141,11 +144,27 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 	if !ok {
 		return nil, fmt.Errorf("unknown harness %q", req.Harness)
 	}
-	if strings.TrimSpace(req.Prompt) == "" {
-		return nil, fmt.Errorf("prompt cannot be empty")
+	if strings.TrimSpace(req.Prompt) == "" && len(req.Attachments) == 0 {
+		return nil, fmt.Errorf("prompt or attachment is required")
 	}
 	if req.RunID == "" {
 		req.RunID = "run_" + randHex(6)
+	}
+	if req.Scope == "" {
+		req.Scope = m.host.Scopes().DefaultScope()
+	}
+
+	// Stage uploaded attachments and @file mentions for the harness prompt
+	if len(req.Attachments) > 0 {
+		stagedLines := stageRunAttachments(req.RunID, req.Scope, m.host.Scopes(), req.Attachments)
+		if len(stagedLines) > 0 {
+			prefix := "Attached context:\n" + strings.Join(stagedLines, "\n")
+			if strings.TrimSpace(req.Prompt) != "" {
+				req.Prompt = prefix + "\n\n" + strings.TrimSpace(req.Prompt)
+			} else {
+				req.Prompt = prefix + "\n\nPlease inspect the attached context."
+			}
+		}
 	}
 
 	info := m.host.HostInfo()
@@ -335,9 +354,54 @@ func ComposeHandoffPrompt(req HandoffRequest, transcript []TranscriptEvent, gitS
 	return sb.String()
 }
 
+func stageRunAttachments(runID, scopeName string, scopes *scope.Manager, atts []PromptAttachment) []string {
+	var lines []string
+	var stageDir string
+	for _, att := range atts {
+		if rel := strings.TrimSpace(att.RelPath); rel != "" {
+			lines = append(lines, "- Workspace reference: @"+rel)
+			continue
+		}
+		if strings.TrimSpace(att.DataB64) == "" {
+			continue
+		}
+		b64 := strings.TrimSpace(att.DataB64)
+		if comma := strings.Index(b64, ","); comma > 0 && strings.HasPrefix(b64[:comma], "data:") {
+			b64 = b64[comma+1:]
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if stageDir == "" {
+			stageDir = filepath.Join(os.TempDir(), "openreins-uploads", filepath.Base(runID))
+			if merr := os.MkdirAll(stageDir, 0o700); merr != nil {
+				continue
+			}
+		}
+		safeName := filepath.Base(strings.TrimSpace(att.Name))
+		if safeName == "" || safeName == "." || safeName == ".." {
+			safeName = "attachment-" + randHex(3)
+		}
+		dst := filepath.Join(stageDir, safeName)
+		if werr := os.WriteFile(dst, raw, 0o600); werr != nil {
+			continue
+		}
+		disp := dst
+		if scopes != nil {
+			disp = scopes.TranslateForScope(dst, scopeName)
+		}
+		lines = append(lines, fmt.Sprintf("- Staged file (%s): %s", safeName, disp))
+	}
+	return lines
+}
+
 // HandleRPC processes harness.* JSON-RPC 2.0 requests registered on agent.Daemon.
 func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawMessage) (any, *protocol.RPCError, bool) {
 	switch method {
+	case "harness.catalog":
+		return map[string]any{"catalogs": BuildCatalogs(m.host.Scopes())}, nil, true
+
 	case "harness.sessions":
 		var p struct {
 			Harness string `json:"harness"`
@@ -367,8 +431,8 @@ func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawM
 
 	case "harness.run":
 		var req RunRequest
-		if err := json.Unmarshal(params, &req); err != nil || req.Harness == "" || strings.TrimSpace(req.Prompt) == "" {
-			return nil, protocol.NewRPCError(protocol.CodeInvalidParams, "harness and prompt are required"), true
+		if err := json.Unmarshal(params, &req); err != nil || req.Harness == "" || (strings.TrimSpace(req.Prompt) == "" && len(req.Attachments) == 0) {
+			return nil, protocol.NewRPCError(protocol.CodeInvalidParams, "harness and prompt or attachments are required"), true
 		}
 		run, err := m.StartRun(ctx, req)
 		if err != nil {

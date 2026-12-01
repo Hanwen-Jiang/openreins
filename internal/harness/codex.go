@@ -229,7 +229,7 @@ func (c *codexAdapter) StartRun(
 	}
 
 	// Prefer codex app-server on POSIX for full-duplex HITL approval & interrupt; fallback to codex exec --json
-	if scopeName != "windows" && req.PermissionMode != "auto" {
+	if scopeName != "windows" && req.PermissionMode != "auto" && req.PermissionMode != "workspace-write" {
 		if sid, cancel, err := c.startAppServerRun(ctx, scopes, scopeName, bin, hostCwd, readOnly, req, broker, emit); err == nil {
 			return sid, cancel, nil
 		}
@@ -313,6 +313,9 @@ func (c *codexAdapter) startAppServerRun(
 		}
 		if req.Model != "" {
 			params["model"] = req.Model
+		}
+		if req.Effort != "" {
+			params["reasoningEffort"] = req.Effort
 		}
 		_ = sendJSON(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "thread/start", "params": params})
 	}
@@ -481,9 +484,16 @@ func (c *codexAdapter) startExecJSONRun(
 	args := []string{"exec", "--json"}
 	if readOnly || req.PermissionMode == "plan" {
 		args = append(args, "-s", "read-only")
+	} else if req.PermissionMode == "workspace-write" {
+		args = append(args, "--full-auto")
+	} else if req.PermissionMode == "auto" {
+		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 	}
 	if req.Model != "" {
 		args = append(args, "-m", req.Model)
+	}
+	if req.Effort != "" {
+		args = append(args, "-c", "model_reasoning_effort="+req.Effort)
 	}
 	if req.SessionID != "" {
 		args = append(args, "resume", req.SessionID, req.Prompt)

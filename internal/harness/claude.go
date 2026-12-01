@@ -265,6 +265,9 @@ func (c *claudeAdapter) StartRun(
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
+	if e := strings.ToLower(strings.TrimSpace(req.Effort)); e == "low" || e == "medium" || e == "high" || e == "max" {
+		args = append(args, "--effort", e)
+	}
 	if req.SessionID != "" {
 		args = append(args, "--resume", req.SessionID)
 	}
@@ -274,6 +277,8 @@ func (c *claudeAdapter) StartRun(
 		args = append(args, "--permission-mode", "plan")
 	} else if req.PermissionMode == "plan" {
 		args = append(args, "--permission-mode", "plan")
+	} else if req.PermissionMode == "acceptEdits" {
+		args = append(args, "--permission-mode", "acceptEdits")
 	} else if req.PermissionMode == "auto" {
 		args = append(args, "--dangerously-skip-permissions")
 	} else if broker != nil && broker.LoopbackURL() != "" && scopeName != "windows" {

@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -52,6 +55,8 @@ func main() {
 		err = runStatus(args)
 	case "roots":
 		err = runRoots(args)
+	case "mcp-perm-bridge":
+		err = runMCPPermBridge(args)
 	case "version", "-v", "--version":
 		fmt.Printf("reins %s (%s/%s)\n", agent.Version, runtime.GOOS, runtime.GOARCH)
 		return
@@ -101,6 +106,9 @@ func runUp(args []string) error {
 	}
 
 	daemon := agent.NewDaemon(ctx, store)
+	harnessMgr := harness.NewManager(daemon)
+	defer harnessMgr.Close()
+	daemon.RegisterExtra(harnessMgr.HandleRPC)
 
 	// Apply CLI --root / --name / --allow-pty flags into store if provided
 	if len(rootFlags) > 0 || *hostName != "" {
@@ -387,4 +395,108 @@ func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// runMCPPermBridge runs an MCP stdio server used by Claude Code (--permission-prompt-tool)
+// to relay HITL tool permission prompts synchronously to the OpenReins ApprovalBroker.
+func runMCPPermBridge(args []string) error {
+	fs := flag.NewFlagSet("mcp-perm-bridge", flag.ExitOnError)
+	brokerURL := fs.String("broker-url", "", "ApprovalBroker loopback HTTP URL")
+	runID := fs.String("run-id", "", "Run ID")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var req struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Method  string          `json:"method"`
+			Params  json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal([]byte(line), &req) != nil {
+			continue
+		}
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			continue // notification
+		}
+		var result any
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]string{"name": "reins_perm", "version": agent.Version},
+			}
+		case "tools/list":
+			result = map[string]any{
+				"tools": []map[string]any{{
+					"name":        "approve",
+					"description": "Ask remote OpenReins user to approve or deny a tool invocation",
+					"inputSchema": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"tool_name": map[string]string{"type": "string"},
+							"input":     map[string]string{"type": "object"},
+						},
+					},
+				}},
+			}
+		case "tools/call":
+			var callP struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			}
+			_ = json.Unmarshal(req.Params, &callP)
+			tName, _ := callP.Arguments["tool_name"].(string)
+			tInputBytes, _ := json.Marshal(callP.Arguments["input"])
+
+			approved := false
+			note := "Denied by OpenReins"
+			if *brokerURL != "" {
+				payload, _ := json.Marshal(map[string]string{
+					"run_id":    *runID,
+					"tool_name": tName,
+					"tool_args": string(tInputBytes),
+				})
+				resp, err := (&http.Client{Timeout: 16 * time.Minute}).Post(*brokerURL+"/approve", "application/json", bytes.NewReader(payload))
+				if err == nil {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+					_ = resp.Body.Close()
+					var out struct {
+						Approved bool   `json:"approved"`
+						Note     string `json:"note"`
+					}
+					if json.Unmarshal(body, &out) == nil {
+						approved = out.Approved
+						if out.Note != "" {
+							note = out.Note
+						}
+					}
+				}
+			}
+			decision := map[string]any{"behavior": "deny", "message": note}
+			if approved {
+				decision = map[string]any{"behavior": "allow", "updatedInput": callP.Arguments["input"]}
+			}
+			decJSON, _ := json.Marshal(decision)
+			result = map[string]any{
+				"content": []map[string]string{{"type": "text", "text": string(decJSON)}},
+			}
+		default:
+			result = map[string]any{}
+		}
+		respBytes, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result":  result,
+		})
+		fmt.Println(string(respBytes))
+	}
+	return nil
 }

@@ -328,7 +328,7 @@ export const App: React.FC = () => {
               selectedJumpPath={jumpTarget}
             />
           )}
-          {activeTab === "harnesses" && <HarnessesView rpc={rpcInst} />}
+          {activeTab === "harnesses" && <HarnessesView rpc={rpcInst} hostInfo={hostInfo} />}
           {activeTab === "entries" && <EntryPointsView />}
           {activeTab === "roots" && (
             <RootsManager

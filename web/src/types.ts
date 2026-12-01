@@ -142,3 +142,48 @@ export interface HarnessProbe {
   scopes: HarnessScopeStatus[];
   capabilities: string[];
 }
+
+export interface SessionSummary {
+  id: string;
+  harness: string;
+  scope: string;
+  title: string;
+  cwd?: string;
+  model?: string;
+  status: string;
+  updated_at: number;
+}
+
+export interface TranscriptEvent {
+  index: number;
+  kind: "user" | "assistant_text" | "thinking_summary" | "tool_call" | "approval_request" | "approval_resolved" | "status" | "error";
+  content?: string;
+  tool_name?: string;
+  tool_id?: string;
+  tool_status?: string;
+  tool_args?: string;
+  tool_output?: string;
+  approval_id?: string;
+  approved?: boolean;
+  timestamp?: number;
+}
+
+export interface ActiveRun {
+  run_id: string;
+  harness: string;
+  scope: string;
+  root_id?: string;
+  session_id: string;
+  status: string;
+  events: TranscriptEvent[];
+  started_at: number;
+}
+
+export interface LiveHarnessEvent {
+  run_id: string;
+  harness: string;
+  scope: string;
+  session_id: string;
+  status?: string;
+  event: TranscriptEvent;
+}

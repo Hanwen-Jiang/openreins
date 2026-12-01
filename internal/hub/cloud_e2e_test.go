@@ -124,6 +124,7 @@ func TestCloudLiveE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ws dial %s: %v", wsURL, err)
 	}
+	conn.SetReadLimit(20 * 1024 * 1024)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
 	var ptyMu sync.Mutex
@@ -326,5 +327,32 @@ func TestCloudLiveE2E(t *testing.T) {
 	if hp.Error != nil || !strings.Contains(string(hp.Result), `"installed":true`) {
 		t.Fatalf("harness.probe unexpected: %s err=%v", string(hp.Result), hp.Error)
 	}
-	t.Logf("Cloud E2E verified end-to-end against %s!", baseURL)
+
+	// 11. Phase 2: harness.sessions & harness.transcript across real host sessions
+	hs := call("hs1", "harness.sessions", map[string]any{"limit": 20})
+	if hs.Error != nil {
+		t.Fatalf("harness.sessions failed: %v", hs.Error)
+	}
+	var sessOut struct {
+		Sessions []struct {
+			ID      string `json:"id"`
+			Harness string `json:"harness"`
+			Scope   string `json:"scope"`
+			Title   string `json:"title"`
+		} `json:"sessions"`
+	}
+	_ = json.Unmarshal(hs.Result, &sessOut)
+	if len(sessOut.Sessions) == 0 {
+		t.Fatalf("expected real discovered sessions on host, got 0")
+	}
+	first := sessOut.Sessions[0]
+	ht := call("ht1", "harness.transcript", map[string]any{
+		"harness":    first.Harness,
+		"scope":      first.Scope,
+		"session_id": first.ID,
+	})
+	if ht.Error != nil {
+		t.Fatalf("harness.transcript (%s/%s) failed: %v", first.Harness, first.ID, ht.Error)
+	}
+	t.Logf("Cloud E2E verified end-to-end against %s (discovered %d sessions; sample %s/%s)!", baseURL, len(sessOut.Sessions), first.Harness, first.ID)
 }

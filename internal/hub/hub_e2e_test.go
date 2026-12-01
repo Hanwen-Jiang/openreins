@@ -111,6 +111,7 @@ func TestHubPairingAndEndToEndRPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client ws dial: %v", err)
 	}
+	cliConn.SetReadLimit(20 * 1024 * 1024)
 	defer cliConn.Close(websocket.StatusNormalClosure, "done")
 
 	callRPC := func(id, method string, params any) protocol.Envelope {

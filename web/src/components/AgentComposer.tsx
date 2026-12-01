@@ -30,6 +30,9 @@ import type {
   SessionSummary,
   WorkspaceRoot,
 } from "../types";
+import { ModelPicker, type ModelEffort, type PickerModel } from "./ui/model-picker-clean";
+import { Badge } from "./ui/badge-clean";
+import { Tooltip } from "./ui/tooltip-clean";
 
 interface Props {
   rpc: HostRPCClient | null;
@@ -43,6 +46,7 @@ interface Props {
   selectedSession: SessionSummary | null;
   isRunning: boolean;
   submitting: boolean;
+  prefillPrompt?: { id: number; text: string } | null;
   onChangeHarness: (h: string) => void;
   onChangeScope: (s: string) => void;
   onChangeRoot: (r: string) => void;
@@ -65,15 +69,6 @@ const HARNESS_DISPLAY: Record<string, string> = {
   codebuddy: "WorkBuddy",
   trae: "Trae",
   qoder: "Qoder",
-};
-
-const EFFORT_LABELS: Record<string, string> = {
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra High",
-  max: "Max",
-  ultra: "Ultra",
 };
 
 const FALLBACK_CATALOG: HarnessCatalog = {
@@ -101,6 +96,7 @@ export const AgentComposer: React.FC<Props> = ({
   selectedSession,
   isRunning,
   submitting,
+  prefillPrompt,
   onChangeHarness,
   onChangeScope,
   onChangeRoot,
@@ -112,21 +108,17 @@ export const AgentComposer: React.FC<Props> = ({
     [catalogs, harness]
   );
 
+  const pickerModels: PickerModel[] = useMemo(() => toPickerModels(catalog.models), [catalog.models]);
+
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
-  const [model, setModel] = useState(catalog.default_model || "");
-  const [effort, setEffort] = useState(catalog.default_effort || "");
-  const [customModelOpen, setCustomModelOpen] = useState(false);
-  const [customModelDraft, setCustomModelDraft] = useState("");
+  const [model, setModel] = useState(catalog.default_model || pickerModels[0]?.id || "");
+  const [thinking, setThinking] = useState(true);
+  const [effort, setEffort] = useState<ModelEffort>(clampEffort(catalog.default_effort));
   const [permMode, setPermMode] = useState(catalog.default_permission || "hitl");
 
-  // Open menu state: null | "context" | "agent" | "model" | "perm"
-  const [openMenu, setOpenMenu] = useState<"context" | "agent" | "model" | "perm" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"context" | "agent" | "perm" | null>(null);
   const [ctxFlyout, setCtxFlyout] = useState<"folder" | "mentions" | "actions" | null>(null);
-  const [hoverModelIdx, setHoverModelIdx] = useState<number | null>(null);
-  const [hoverSubIdx, setHoverSubIdx] = useState<number | null>(null);
-
-  // @mention quick search state inside "+ -> Mentions"
   const [mentionQuery, setMentionQuery] = useState("");
   const [mentionHits, setMentionHits] = useState<SearchHit[]>([]);
 
@@ -134,20 +126,26 @@ export const AgentComposer: React.FC<Props> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Sync defaults when harness or catalog updates
   useEffect(() => {
-    setModel(catalog.default_model || "");
-    setEffort(catalog.default_effort || "");
+    const firstId = pickerModels[0]?.id ?? "";
+    const defId = catalog.default_model || firstId;
+    setModel(pickerModels.some((m) => m.id === defId) ? defId : firstId);
+    const nextEff = clampEffort(catalog.default_effort);
+    setEffort(nextEff);
+    setThinking(catalog.default_effort !== "low");
     setPermMode(catalog.default_permission || catalog.permissions[0]?.id || "hitl");
-    setCustomModelOpen(false);
-    setHoverModelIdx(null);
-    setHoverSubIdx(null);
     if (catalog.locked_scope && catalog.locked_scope !== scope) {
       onChangeScope(catalog.locked_scope);
     }
   }, [harness, catalog.harness, catalog.default_model, catalog.default_permission]);
 
-  // Close popovers on outside click or Escape
+  useEffect(() => {
+    if (prefillPrompt?.text) {
+      setPrompt(prefillPrompt.text);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+  }, [prefillPrompt?.id]);
+
   useEffect(() => {
     if (!openMenu) return;
     const onDocDown = (e: MouseEvent) => {
@@ -171,7 +169,6 @@ export const AgentComposer: React.FC<Props> = ({
     };
   }, [openMenu]);
 
-  // Debounced workspace file search for @Mentions
   useEffect(() => {
     if (openMenu !== "context" || ctxFlyout !== "mentions" || !rpc || !rootId) {
       return;
@@ -242,10 +239,11 @@ export const AgentComposer: React.FC<Props> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting || (!prompt.trim() && attachments.length === 0)) return;
+    const effectiveEffort = thinking ? effort : "low";
     await onSubmitRun({
       prompt: prompt.trim(),
       model,
-      effort,
+      effort: effectiveEffort,
       permissionMode: permMode,
       attachments,
     });
@@ -256,7 +254,6 @@ export const AgentComposer: React.FC<Props> = ({
     }
   };
 
-  const modelDisp = describeActiveModel(catalog.models, model, effort);
   const activePerm: PermissionOption =
     catalog.permissions.find((p) => p.id === permMode) ||
     catalog.permissions[0] ||
@@ -279,7 +276,6 @@ export const AgentComposer: React.FC<Props> = ({
       />
 
       <form className="ag-composer" onSubmit={handleSubmit}>
-        {/* Top Thumbnail & Reference Strip (only rendered when attachments exist) */}
         {attachments.length > 0 && (
           <div className="ag-composer-attachments">
             {attachments.map((att) =>
@@ -315,16 +311,16 @@ export const AgentComposer: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Middle Input Area */}
         <div className="ag-composer-body">
           <textarea
             ref={textareaRef}
             className="ag-composer-input"
             rows={2}
+            aria-label="Prompt input"
             placeholder={
               selectedSession
-                ? `Continue ${HARNESS_DISPLAY[selectedSession.harness] || selectedSession.harness} session ${selectedSession.id.slice(0, 8)}… (Ctrl+V to paste image)`
-                : `Ask ${HARNESS_DISPLAY[harness] || harness}${activeRoot ? ` in ${activeRoot.name}` : ""}… (Enter to run, Ctrl+V image)`
+                ? `Continue ${HARNESS_DISPLAY[selectedSession.harness] || selectedSession.harness} session ${selectedSession.id.slice(0, 8)}… (@ to mention, / for actions)`
+                : "Ask anything, @ to mention, / for actions"
             }
             value={prompt}
             onPaste={handlePaste}
@@ -344,24 +340,24 @@ export const AgentComposer: React.FC<Props> = ({
           />
         </div>
 
-        {/* Single-Row Bottom Action Bar */}
         <div className="ag-composer-bar">
           <div className="ag-bar-left">
-            {/* + Add Context Popover */}
+            {/* + Add Context */}
             <div className="ag-anchor">
-              <button
-                type="button"
-                className="ag-plus-btn"
-                aria-label="Add context"
-                aria-expanded={openMenu === "context"}
-                title="Add Context, Files, Folder, @Mentions, or Actions"
-                onClick={() => {
-                  setCtxFlyout(null);
-                  setOpenMenu((m) => (m === "context" ? null : "context"));
-                }}
-              >
-                <Plus size={14} />
-              </button>
+              <Tooltip content="Add context, folder, @mention or /action" side="top">
+                <button
+                  type="button"
+                  className="ag-plus-btn"
+                  aria-label="Add context"
+                  aria-expanded={openMenu === "context"}
+                  onClick={() => {
+                    setCtxFlyout(null);
+                    setOpenMenu((m) => (m === "context" ? null : "context"));
+                  }}
+                >
+                  <Plus size={14} />
+                </button>
+              </Tooltip>
 
               {openMenu === "context" && (
                 <div className="ag-popover" style={{ minWidth: 215 }}>
@@ -409,9 +405,7 @@ export const AgentComposer: React.FC<Props> = ({
                             }}
                           >
                             <span className="ag-menu-row-main">
-                              <span className={`chip ${r.mode}`} style={{ fontSize: 10, padding: "0 5px" }}>
-                                {r.mode.toUpperCase()}
-                              </span>
+                              <Badge tone={r.mode === "rw" ? "success" : "warning"}>{r.mode.toUpperCase()}</Badge>
                               <span className="mono">{r.name}</span>
                             </span>
                             {r.id === rootId && <Check size={13} />}
@@ -523,7 +517,10 @@ export const AgentComposer: React.FC<Props> = ({
                             >
                               <div>
                                 <div className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-                                  {act.command} <span style={{ fontWeight: 500, fontFamily: "var(--font-sans)", color: "var(--text-2)" }}>· {act.label}</span>
+                                  {act.command}{" "}
+                                  <span style={{ fontWeight: 500, fontFamily: "var(--font-sans)", color: "var(--text-2)" }}>
+                                    · {act.label}
+                                  </span>
                                 </div>
                                 <div className="ag-perm-desc">{act.description}</div>
                               </div>
@@ -537,14 +534,14 @@ export const AgentComposer: React.FC<Props> = ({
               )}
             </div>
 
-            {/* Compact Harness Pill */}
+            {/* Harness Selector */}
             <div className="ag-anchor">
               <button
                 type="button"
                 className="ag-ghost-trigger"
                 aria-expanded={openMenu === "agent"}
                 onClick={() => setOpenMenu((m) => (m === "agent" ? null : "agent"))}
-                title={`Agent: ${HARNESS_DISPLAY[harness] || harness} · [${scope}] · ${activeRoot?.name || "root"}`}
+                title={`Harness: ${HARNESS_DISPLAY[harness] || harness} · [${scope}] · ${activeRoot?.name || "root"}`}
               >
                 <Bot size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
                 <span style={{ fontWeight: 550 }}>{HARNESS_DISPLAY[harness] || harness}</span>
@@ -561,7 +558,15 @@ export const AgentComposer: React.FC<Props> = ({
                   <div className="ag-menu-header">Agent Harness</div>
                   {(probes.length > 0
                     ? probes
-                    : Object.keys(HARNESS_DISPLAY).map((id) => ({ id, name: HARNESS_DISPLAY[id], installed: true, running: false, tier: 1, scopes: [], capabilities: [] }))
+                    : Object.keys(HARNESS_DISPLAY).map((id) => ({
+                        id,
+                        name: HARNESS_DISPLAY[id],
+                        installed: true,
+                        running: false,
+                        tier: 1,
+                        scopes: [],
+                        capabilities: [],
+                      }))
                   ).map((p) => (
                     <button
                       type="button"
@@ -574,11 +579,7 @@ export const AgentComposer: React.FC<Props> = ({
                     >
                       <span className="ag-menu-row-main">
                         <span>{HARNESS_DISPLAY[p.id] || p.name}</span>
-                        {!p.installed && (
-                          <span className="ag-badge-new" style={{ opacity: 0.6 }}>
-                            Missing
-                          </span>
-                        )}
+                        {!p.installed && <Badge tone="neutral">Missing</Badge>}
                       </span>
                       {p.id === harness && <Check size={13} />}
                     </button>
@@ -587,223 +588,24 @@ export const AgentComposer: React.FC<Props> = ({
               )}
             </div>
 
-            {/* Cascading Model -> Thinking effort Popover */}
-            <div className="ag-anchor">
-              <button
-                type="button"
-                className="ag-ghost-trigger"
-                aria-expanded={openMenu === "model"}
-                onClick={() => {
-                  setHoverModelIdx(null);
-                  setHoverSubIdx(null);
-                  setOpenMenu((m) => (m === "model" ? null : "model"));
-                }}
-              >
-                <span style={{ fontWeight: 550, color: "var(--text)" }}>{modelDisp.primary}</span>
-                {modelDisp.secondary && (
-                  <span style={{ color: "var(--muted)" }}>{modelDisp.secondary}</span>
-                )}
-                <ChevronDown size={12} style={{ color: "var(--muted)" }} />
-              </button>
-
-              {openMenu === "model" && (
-                <div className="ag-popover" style={{ minWidth: 292 }}>
-                  <div className="ag-menu-header">Model</div>
-                  {catalog.models.map((m, idx) => {
-                    const hasSubmodels = Boolean(m.submodels && m.submodels.length > 0);
-                    const hasEfforts = Boolean(m.efforts && m.efforts.length > 0);
-                    const isSelected =
-                      model === m.id || (hasSubmodels && m.submodels!.some((s) => s.id === model));
-                    const isHovered = hoverModelIdx === idx;
-                    const inlineEffort =
-                      isSelected && !hasSubmodels
-                        ? effort || m.default_effort
-                        : hasSubmodels && isSelected
-                          ? `${m.submodels!.find((s) => s.id === model)?.label || ""} ${formatEffort(effort)}`
-                          : m.default_effort;
-
-                    return (
-                      <div
-                        key={m.id || "_default"}
-                        className="ag-menu-item-wrap"
-                        onMouseEnter={() => {
-                          setHoverModelIdx(idx);
-                          setHoverSubIdx(null);
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className={`ag-menu-row ${isHovered ? "active-hover" : ""}`}
-                          onClick={() => {
-                            if (hasSubmodels) {
-                              const defSub =
-                                m.submodels!.find((s) => s.id === model) ||
-                                m.submodels!.find((s) => s.id === catalog.default_model) ||
-                                m.submodels![0];
-                              if (defSub) {
-                                setModel(defSub.id);
-                                setEffort(defSub.default_effort || "high");
-                              }
-                            } else {
-                              setModel(m.id);
-                              setEffort(m.default_effort || "");
-                            }
-                            setOpenMenu(null);
-                          }}
-                        >
-                          <span className="ag-menu-row-main">
-                            <span style={{ fontWeight: isSelected ? 600 : 450 }}>{m.label}</span>
-                            {inlineEffort && (
-                              <span style={{ color: "var(--muted)", fontSize: 12 }}>
-                                {hasSubmodels ? inlineEffort : formatEffort(inlineEffort)}
-                              </span>
-                            )}
-                            {m.badge && <span className="ag-badge-new">{m.badge}</span>}
-                          </span>
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            {isSelected && <Check size={13} />}
-                            {(hasSubmodels || hasEfforts) && (
-                              <ChevronRight size={13} style={{ color: "var(--muted)" }} />
-                            )}
-                          </span>
-                        </button>
-
-                        {/* Flyout Stage 1: Thinking Effort OR Submodels (e.g. Orchestrator) */}
-                        {isHovered && hasEfforts && !hasSubmodels && (
-                          <div className="ag-flyout">
-                            <div className="ag-menu-header">Thinking effort</div>
-                            {m.efforts!.map((eff) => {
-                              const effActive = model === m.id && (effort || m.default_effort) === eff;
-                              return (
-                                <button
-                                  type="button"
-                                  key={eff}
-                                  className="ag-menu-row"
-                                  onClick={() => {
-                                    setModel(m.id);
-                                    setEffort(eff);
-                                    setOpenMenu(null);
-                                  }}
-                                >
-                                  <span>{formatEffort(eff)}</span>
-                                  {effActive && <Check size={13} />}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {isHovered && hasSubmodels && (
-                          <div className="ag-flyout" style={{ minWidth: 235 }}>
-                            {m.submodels!.map((sub, sIdx) => {
-                              const subSelected = model === sub.id;
-                              const subHovered = hoverSubIdx === sIdx;
-                              const subEff = subSelected ? effort || sub.default_effort : sub.default_effort;
-                              return (
-                                <div
-                                  key={sub.id}
-                                  className="ag-menu-item-wrap"
-                                  onMouseEnter={() => setHoverSubIdx(sIdx)}
-                                >
-                                  <button
-                                    type="button"
-                                    className={`ag-menu-row ${subHovered ? "active-hover" : ""}`}
-                                    onClick={() => {
-                                      setModel(sub.id);
-                                      setEffort(sub.default_effort || "medium");
-                                      setOpenMenu(null);
-                                    }}
-                                  >
-                                    <span className="ag-menu-row-main">
-                                      <span>{sub.label}</span>
-                                      {subEff && (
-                                        <span style={{ color: "var(--muted)", fontSize: 12 }}>
-                                          {formatEffort(subEff)}
-                                        </span>
-                                      )}
-                                    </span>
-                                    {sub.efforts && sub.efforts.length > 0 && (
-                                      <ChevronRight size={13} style={{ color: "var(--muted)" }} />
-                                    )}
-                                  </button>
-
-                                  {/* Flyout Stage 2: Submodel Thinking Effort */}
-                                  {subHovered && sub.efforts && sub.efforts.length > 0 && (
-                                    <div className="ag-flyout" style={{ minWidth: 165 }}>
-                                      {sub.efforts.map((eff) => {
-                                        const act = model === sub.id && (effort || sub.default_effort) === eff;
-                                        return (
-                                          <button
-                                            type="button"
-                                            key={eff}
-                                            className="ag-menu-row"
-                                            onClick={() => {
-                                              setModel(sub.id);
-                                              setEffort(eff);
-                                              setOpenMenu(null);
-                                            }}
-                                          >
-                                            <span>{formatEffort(eff)}</span>
-                                            {act && <Check size={13} />}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-
-                  <div className="ag-menu-divider" />
-                  {customModelOpen ? (
-                    <div style={{ display: "flex", gap: 6, padding: "4px 6px" }}>
-                      <input
-                        className="input mono"
-                        autoFocus
-                        placeholder="Custom model ID…"
-                        value={customModelDraft}
-                        onChange={(e) => setCustomModelDraft(e.target.value)}
-                        style={{ flex: 1, height: 28, fontSize: 12 }}
-                      />
-                      <button
-                        type="button"
-                        className="btn primary"
-                        style={{ height: 28, fontSize: 11.5 }}
-                        onClick={() => {
-                          setModel(customModelDraft.trim());
-                          setEffort("");
-                          setCustomModelOpen(false);
-                          setOpenMenu(null);
-                        }}
-                      >
-                        Set
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      className="ag-menu-row"
-                      onMouseEnter={() => setHoverModelIdx(null)}
-                      onClick={() => {
-                        setCustomModelDraft(model);
-                        setCustomModelOpen(true);
-                      }}
-                    >
-                      <span style={{ color: "var(--text-2)" }}>Custom model ID…</span>
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
+            {/* AffectUI Pro ModelPicker (opens upward, with speed/quality/cost bars + thinking effort) */}
+            {pickerModels.length > 0 && (
+              <ModelPicker
+                side="top"
+                align="start"
+                models={pickerModels}
+                value={model}
+                onChange={(id) => setModel(id)}
+                thinking={thinking}
+                onThinkingChange={(on) => setThinking(on)}
+                effort={effort}
+                onEffortChange={(eff) => setEffort(eff)}
+              />
+            )}
           </div>
 
           <div className="ag-bar-right">
-            {/* Local Permissions Rich Popover */}
+            {/* Local Permissions */}
             <div className="ag-anchor">
               <button
                 type="button"
@@ -838,7 +640,7 @@ export const AgentComposer: React.FC<Props> = ({
                           <div>
                             <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 550 }}>
                               <span>{p.label}</span>
-                              {p.badge && <span className="ag-badge-new">{p.badge}</span>}
+                              {p.badge && <Badge tone="neutral">{p.badge}</Badge>}
                             </div>
                             <div className="ag-perm-desc">{p.description}</div>
                           </div>
@@ -851,27 +653,28 @@ export const AgentComposer: React.FC<Props> = ({
               )}
             </div>
 
-            {/* Circular Send / Stop Action */}
             {isRunning ? (
-              <button
-                type="button"
-                className="ag-send-btn stop"
-                aria-label="Stop running agent"
-                title="Stop agent"
-                onClick={onCancelRun}
-              >
-                <Square size={13} />
-              </button>
+              <Tooltip content="Stop agent" side="top">
+                <button
+                  type="button"
+                  className="ag-send-btn stop"
+                  aria-label="Stop running agent"
+                  onClick={onCancelRun}
+                >
+                  <Square size={13} />
+                </button>
+              </Tooltip>
             ) : (
-              <button
-                type="submit"
-                className="ag-send-btn"
-                aria-label="Send prompt"
-                title="Send (Enter)"
-                disabled={submitting || (!prompt.trim() && attachments.length === 0)}
-              >
-                <ArrowRight size={15} />
-              </button>
+              <Tooltip content="Run" shortcut="Enter" side="top">
+                <button
+                  type="submit"
+                  className="ag-send-btn"
+                  aria-label="Send prompt"
+                  disabled={submitting || (!prompt.trim() && attachments.length === 0)}
+                >
+                  <ArrowRight size={15} />
+                </button>
+              </Tooltip>
             )}
           </div>
         </div>
@@ -893,30 +696,47 @@ function PermIcon({ name, size }: { name: string; size: number }) {
   }
 }
 
-function formatEffort(eff?: string): string {
-  if (!eff) return "";
-  return EFFORT_LABELS[eff.toLowerCase()] || eff;
+function clampEffort(raw?: string): ModelEffort {
+  const low = (raw || "").toLowerCase();
+  if (low === "low" || low === "medium" || low === "high") return low;
+  return "high";
 }
 
-function describeActiveModel(
-  models: ModelOption[],
-  modelId: string,
-  effort: string
-): { primary: string; secondary: string } {
+function rateModel(id: string): { desc: string; speed?: 1 | 2 | 3 | 4 | 5; quality?: 1 | 2 | 3 | 4 | 5; cost?: 1 | 2 | 3 | 4 | 5 } {
+  const s = id.toLowerCase();
+  if (!s || s === "auto") return { desc: "Workspace profile default" };
+  if (s.includes("lite")) return { desc: "Fastest light replies", speed: 5, quality: 3, cost: 1 };
+  if (s.includes("flash") || s.includes("haiku") || s.includes("mini")) return { desc: "Quick daily tasks", speed: 5, quality: 4, cost: 2 };
+  if (s.includes("sonnet") || s.includes("hydrogen")) return { desc: "Balanced reasoning & code", speed: 4, quality: 5, cost: 3 };
+  if (s.includes("opus") || s.includes("astra") || s.includes("reasoner")) return { desc: "Deepest architecture & debug", speed: 2, quality: 5, cost: 5 };
+  return { desc: "Host model", speed: 4, quality: 4, cost: 3 };
+}
+
+function toPickerModels(models: ModelOption[]): PickerModel[] {
+  const seen = new Set<string>();
+  const out: PickerModel[] = [];
+
+  const pushOpt = (m: ModelOption) => {
+    const id = m.id;
+    if (seen.has(id)) return;
+    seen.add(id);
+    const meta = rateModel(id);
+    out.push({
+      id,
+      name: m.label || id || "Default",
+      description: meta.desc,
+      speed: meta.speed,
+      quality: meta.quality,
+      cost: meta.cost,
+    });
+  };
+
   for (const m of models) {
-    if (m.submodels) {
-      const sub = m.submodels.find((s) => s.id === modelId);
-      if (sub) {
-        const eff = formatEffort(effort || sub.default_effort);
-        return { primary: m.label, secondary: eff ? `${sub.label} ${eff}` : sub.label };
-      }
-    }
-    if (m.id === modelId) {
-      return { primary: m.label, secondary: formatEffort(effort || m.default_effort) };
+    if (m.submodels && m.submodels.length > 0) {
+      m.submodels.forEach(pushOpt);
+    } else {
+      pushOpt(m);
     }
   }
-  if (!modelId) {
-    return { primary: "Default", secondary: formatEffort(effort) };
-  }
-  return { primary: modelId, secondary: formatEffort(effort) };
+  return out;
 }

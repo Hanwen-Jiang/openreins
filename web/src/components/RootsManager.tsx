@@ -1,16 +1,31 @@
 import React, { useState } from "react";
-import { Cpu, FolderPlus, HardDrive, Shield, Trash2 } from "lucide-react";
+import { Activity, Cpu, FolderPlus, HardDrive, MemoryStick, Shield, Trash2 } from "lucide-react";
 import type { HostRPCClient } from "../lib/rpc";
 import type { HostInfo, TelemetrySnapshot, WorkspaceRoot } from "../types";
+import type { TelemetryPoint } from "../App";
+import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
+import { Select } from "./ui/select-clean";
+import { StatCard } from "./ui/stat-card-clean";
+import { Switch } from "./ui/switch-clean";
+import { Tooltip } from "./ui/tooltip-clean";
+import { TrendChart } from "./ui/trend-chart-clean";
 
 interface Props {
   rpc: HostRPCClient | null;
   hostInfo: HostInfo | null;
   telemetry: TelemetrySnapshot | null;
+  telemetryHistory: TelemetryPoint[];
   onHostUpdated: (info: HostInfo) => void;
 }
 
-export const RootsManager: React.FC<Props> = ({ rpc, hostInfo, telemetry, onHostUpdated }) => {
+export const RootsManager: React.FC<Props> = ({
+  rpc,
+  hostInfo,
+  telemetry,
+  telemetryHistory,
+  onHostUpdated,
+}) => {
   const [path, setPath] = useState("");
   const [name, setName] = useState("");
   const [scope, setScope] = useState(hostInfo?.scopes[0]?.name || "wsl");
@@ -60,125 +75,174 @@ export const RootsManager: React.FC<Props> = ({ rpc, hostInfo, telemetry, onHost
     onHostUpdated({ ...hostInfo, roots: res.roots });
   };
 
-  const togglePTY = async () => {
+  const togglePTY = async (next: boolean) => {
     if (!rpc || !hostInfo) return;
     const updated = await rpc.call<HostInfo>("host.set_policy", {
-      allow_pty: !hostInfo.allow_pty,
+      allow_pty: next,
     });
     onHostUpdated(updated);
   };
 
+  const gpu0 = telemetry?.gpus?.[0];
+  const labels = telemetryHistory.length > 0 ? telemetryHistory.map((p) => p.label) : ["now"];
+  const cpuValues = telemetryHistory.length > 0 ? telemetryHistory.map((p) => p.cpu) : [telemetry?.cpu_pct ?? 0];
+  const vramValues = telemetryHistory.length > 0 ? telemetryHistory.map((p) => p.vram) : [0];
+  const ramPct =
+    telemetry && telemetry.mem_total_mb > 0
+      ? Math.round((telemetry.mem_used_mb / telemetry.mem_total_mb) * 100)
+      : 0;
+
   return (
     <div className="page-scroll">
       <div className="page-container">
-        <div className="card-grid">
-          <div className="card">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
-                <Cpu size={16} style={{ color: "var(--accent)" }} />
-                Host Compute &amp; Telemetry
-              </div>
-              <span className="chip mono">{hostInfo?.os}/{hostInfo?.arch}</span>
+        {/* Live Hardware Telemetry Strip (StatCard + TrendChart) */}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 14 }}>
+          <StatCard
+            label="Host CPU Load"
+            icon={<Cpu size={15} />}
+            loading={!telemetry}
+            value={telemetry ? `${telemetry.cpu_pct.toFixed(1)}%` : "0%"}
+            footer={
+              <span className="mono" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                {hostInfo ? `${hostInfo.os}/${hostInfo.arch}` : "Connecting…"}
+              </span>
+            }
+            chart={
+              telemetryHistory.length >= 2 ? (
+                <TrendChart
+                  variant="sparkline"
+                  labels={labels}
+                  series={[{ label: "CPU %", values: cpuValues }]}
+                />
+              ) : undefined
+            }
+          />
+
+          <StatCard
+            label="System Memory"
+            icon={<MemoryStick size={15} />}
+            loading={!telemetry}
+            value={telemetry ? `${ramPct}%` : "0%"}
+            footer={
+              <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                {telemetry ? `${telemetry.mem_used_mb} / ${telemetry.mem_total_mb} MiB` : "Sampling…"}
+              </span>
+            }
+          />
+
+          {gpu0 && (
+            <StatCard
+              label={gpu0.name.replace("NVIDIA GeForce ", "")}
+              icon={<Activity size={15} />}
+              value={`${gpu0.vram_used_mb} MiB`}
+              footer={
+                <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  VRAM {gpu0.vram_used_mb}/{gpu0.vram_total_mb}M · Util {gpu0.util_pct}% · {gpu0.temp_c}°C
+                </span>
+              }
+              chart={
+                telemetryHistory.length >= 2 ? (
+                  <TrendChart
+                    variant="sparkline"
+                    labels={labels}
+                    series={[{ label: "VRAM %", values: vramValues }]}
+                  />
+                ) : undefined
+              }
+            />
+          )}
+        </div>
+
+        {/* Host Security Policy & Scopes */}
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+              <Shield size={16} style={{ color: "var(--accent)" }} />
+              Host Security Policy &amp; Scopes
             </div>
-            {telemetry ? (
-              <div className="tabular mono" style={{ fontSize: 12.5, display: "flex", flexDirection: "column", gap: 6 }}>
-                <div>CPU Load: {telemetry.cpu_pct.toFixed(1)}%</div>
-                <div>
-                  RAM: {telemetry.mem_used_mb} / {telemetry.mem_total_mb} MiB
-                </div>
-                {telemetry.gpus.map((g, idx) => (
-                  <div key={idx} style={{ paddingTop: 6, borderTop: "1px solid var(--line)" }}>
-                    <div>{g.name}</div>
-                    <div style={{ color: "var(--text-2)" }}>
-                      VRAM {g.vram_used_mb}/{g.vram_total_mb} MiB · Util {g.util_pct}% · {g.temp_c}°C
-                    </div>
-                  </div>
-                ))}
-                {telemetry.compute_apps.length > 0 && (
-                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                    GPU Processes:{" "}
-                    {telemetry.compute_apps.map((a) => `${a.process}(${a.pid}:${a.used_mb}M)`).join(", ")}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div style={{ color: "var(--muted)", fontSize: 12 }}>Waiting for telemetry tick...</div>
-            )}
+            {hostInfo && <Badge tone="neutral">{hostInfo.scopes.length} scopes</Badge>}
           </div>
 
-          <div className="card">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
-                <Shield size={16} style={{ color: "var(--accent)" }} />
-                Host Security Policy &amp; Scopes
-              </div>
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <div>
-                  <div style={{ fontWeight: 550 }}>Remote Web PTY</div>
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                    Allow interactive bash / PowerShell terminals in browser
-                  </div>
-                </div>
-                <button className={`btn ${hostInfo?.allow_pty ? "primary" : ""}`} onClick={togglePTY}>
-                  {hostInfo?.allow_pty ? "Enabled" : "Disabled"}
-                </button>
-              </div>
-              <div className="scope-chips">
-                {(hostInfo?.scopes || []).map((s) => (
-                  <span key={s.name} className="chip mono">
-                    [{s.name}] {s.display_name} · {s.home_dir}
-                  </span>
-                ))}
-              </div>
-            </div>
+          <Switch
+            placement="end"
+            label="Remote Web PTY"
+            description="Allow interactive bash / PowerShell terminals inside the browser drawer"
+            checked={Boolean(hostInfo?.allow_pty)}
+            onChange={(e) => togglePTY(e.target.checked)}
+          />
+
+          <div className="scope-chips">
+            {(hostInfo?.scopes || []).map((s) => (
+              <Badge key={s.name} tone={s.available ? "info" : "neutral"} dot={s.available}>
+                [{s.name}] {s.display_name} · {s.home_dir}
+              </Badge>
+            ))}
           </div>
         </div>
 
-        <div className="card">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, marginBottom: 12 }}>
+        {/* Authorized Roots */}
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
             <HardDrive size={16} style={{ color: "var(--accent)" }} />
             Authorized Workspace Roots
           </div>
 
-          <form onSubmit={addRoot} style={{ display: "grid", gridTemplateColumns: "2fr 1fr 110px 90px auto", gap: 8, marginBottom: 14 }}>
+          <form
+            onSubmit={addRoot}
+            style={{
+              display: "grid",
+              gridTemplateColumns: "minmax(180px, 2fr) minmax(120px, 1fr) 125px 100px auto",
+              gap: 8,
+              alignItems: "end",
+            }}
+          >
             <input
               className="input mono"
+              aria-label="Directory path"
               placeholder="Directory path (/mnt/e/workspace or E:\data)"
               value={path}
               onChange={(e) => setPath(e.target.value)}
             />
             <input
               className="input"
+              aria-label="Label"
               placeholder="Label (optional)"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
-            <select className="select mono" value={scope} onChange={(e) => setScope(e.target.value)}>
-              {(hostInfo?.scopes || []).map((s) => (
-                <option key={s.name} value={s.name}>
-                  [{s.name}]
-                </option>
-              ))}
-            </select>
-            <select className="select mono" value={mode} onChange={(e) => setMode(e.target.value as "rw" | "ro")}>
-              <option value="ro">ro</option>
-              <option value="rw">rw</option>
-            </select>
-            <button className="btn primary" type="submit" disabled={busy || !path.trim()}>
-              <FolderPlus size={14} /> Add Root
-            </button>
+            <Select
+              aria-label="Scope"
+              options={(hostInfo?.scopes || [{ name: "wsl", display_name: "WSL" }]).map((s) => ({
+                value: s.name,
+                label: `[${s.name}]`,
+              }))}
+              value={scope}
+              onChange={(v) => setScope(v)}
+            />
+            <Select
+              aria-label="Access mode"
+              options={[
+                { value: "ro", label: "RO" },
+                { value: "rw", label: "RW" },
+              ]}
+              value={mode}
+              onChange={(v) => setMode(v as "rw" | "ro")}
+            />
+            <Button variant="primary" type="submit" loading={busy} disabled={!path.trim()} icon={<FolderPlus size={14} />}>
+              Add Root
+            </Button>
           </form>
 
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-2)", marginBottom: 12 }}>
-            <input type="checkbox" checked={allowSensitive} onChange={(e) => setAllowSensitive(e.target.checked)} />
-            Allow reading sensitive files (.env / keys) in this root (disabled by default)
-          </label>
+          <Switch
+            size="sm"
+            label="Allow reading sensitive files (.env / keys) in this root"
+            checked={allowSensitive}
+            onChange={(e) => setAllowSensitive(e.target.checked)}
+          />
 
           {err && (
-            <div className="chip err" style={{ marginBottom: 10 }}>
-              {err}
+            <div>
+              <Badge tone="danger">{err}</Badge>
             </div>
           )}
 
@@ -198,26 +262,35 @@ export const RootsManager: React.FC<Props> = ({ rpc, hostInfo, telemetry, onHost
                 <tr key={r.id}>
                   <td style={{ fontWeight: 550 }}>{r.name}</td>
                   <td>
-                    <span className="chip mono">[{r.scope}]</span>
+                    <Badge tone="neutral">[{r.scope}]</Badge>
                   </td>
                   <td className="mono">{r.path}</td>
                   <td className="mono" style={{ color: "var(--muted)" }}>
                     {r.alt_path || "—"}
                   </td>
                   <td>
-                    <button
-                      className={`chip ${r.mode === "rw" ? "rw" : "ro"} mono`}
-                      onClick={() => toggleMode(r)}
-                      title="Click to toggle rw/ro"
-                      style={{ cursor: "pointer" }}
-                    >
-                      {r.mode.toUpperCase()}
-                    </button>
+                    <Tooltip content="Click to toggle RW / RO">
+                      <button
+                        type="button"
+                        onClick={() => toggleMode(r)}
+                        style={{ border: "none", background: "transparent", padding: 0 }}
+                      >
+                        <Badge tone={r.mode === "rw" ? "success" : "warning"}>
+                          {r.mode.toUpperCase()}
+                        </Badge>
+                      </button>
+                    </Tooltip>
                   </td>
                   <td>
-                    <button className="btn danger icon-only" onClick={() => removeRoot(r.id)} title="Remove root">
-                      <Trash2 size={13} />
-                    </button>
+                    <Tooltip content="Remove root">
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        aria-label={`Remove ${r.name}`}
+                        icon={<Trash2 size={13} />}
+                        onClick={() => removeRoot(r.id)}
+                      />
+                    </Tooltip>
                   </td>
                 </tr>
               ))}

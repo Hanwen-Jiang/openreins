@@ -1,6 +1,9 @@
 import React, { useState } from "react";
-import { Laptop, X } from "lucide-react";
 import { apiFetch } from "../lib/rpc";
+import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
+import { CodeBlock } from "./ui/code-block-clean";
+import { Dialog } from "./ui/dialog-clean";
 
 interface Props {
   open: boolean;
@@ -14,10 +17,8 @@ export const PairHostModal: React.FC<Props> = ({ open, onClose, onPaired }) => {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
 
-  if (!open) return null;
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     const cleaned = code.replace(/\s+/g, "");
     if (!/^\d{6}$/.test(cleaned)) {
       setErr("Enter the 6-digit numeric pairing code shown by `reins up`.");
@@ -42,56 +43,53 @@ export const PairHostModal: React.FC<Props> = ({ open, onClose, onPaired }) => {
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 15 }}>
-            <Laptop size={17} />
-            Pair Workstation
-          </div>
-          <button className="btn ghost icon-only" onClick={onClose} aria-label="Close">
-            <X size={16} />
-          </button>
-        </div>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      title="Pair Workstation"
+      description="Run the OpenReins bridge daemon on your workstation to receive a 6-digit one-time pairing code."
+      footer={
+        <>
+          <Button type="button" variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" form="pair-host-form" variant="primary" loading={loading}>
+            Bind Device
+          </Button>
+        </>
+      }
+    >
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <CodeBlock
+          language="bash"
+          filename="Terminal"
+          code={`reins up --hub ${window.location.origin}`}
+        />
 
-        <div style={{ fontSize: 12.5, color: "var(--text-2)" }}>
-          Run the bridge daemon on your workstation to receive a 6-digit one-time pairing code:
-          <pre
-            className="mono"
-            style={{
-              margin: "8px 0 0",
-              padding: "8px 10px",
-              borderRadius: 8,
-              background: "var(--surface-2)",
-              border: "1px solid var(--line)",
-              fontSize: 11.5,
-              overflowX: "auto",
-            }}
-          >
-            {`reins up --hub ${window.location.origin}`}
-          </pre>
-        </div>
-
-        <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <form id="pair-host-form" onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div>
-            <label style={{ fontSize: 12, color: "var(--text-2)", display: "block", marginBottom: 4 }}>
+            <label htmlFor="pair-code-input" style={{ fontSize: 12, color: "var(--text-2)", display: "block", marginBottom: 5 }}>
               6-Digit Pairing Code
             </label>
             <input
+              id="pair-code-input"
               className="input mono tabular"
               autoFocus
               maxLength={6}
               placeholder="123456"
               value={code}
               onChange={(e) => setCode(e.target.value)}
-              style={{ width: "100%", letterSpacing: "0.2em", fontSize: 16 }}
+              style={{ width: "100%", letterSpacing: "0.22em", fontSize: 16, height: 38 }}
             />
           </div>
           <div>
-            <label style={{ fontSize: 12, color: "var(--text-2)", display: "block", marginBottom: 4 }}>
-              Device Label (optional)
+            <label htmlFor="pair-name-input" style={{ fontSize: 12, color: "var(--text-2)", display: "block", marginBottom: 5 }}>
+              Device Label <span style={{ color: "var(--muted)" }}>(optional)</span>
             </label>
             <input
+              id="pair-name-input"
               className="input"
               placeholder="e.g. Lab-RTX4080-WSL"
               value={name}
@@ -99,17 +97,13 @@ export const PairHostModal: React.FC<Props> = ({ open, onClose, onPaired }) => {
               style={{ width: "100%" }}
             />
           </div>
-          {err && <div className="chip err">{err}</div>}
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-            <button type="button" className="btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="submit" className="btn primary" disabled={loading}>
-              {loading ? "Binding..." : "Bind Device"}
-            </button>
-          </div>
+          {err && (
+            <div>
+              <Badge tone="danger">{err}</Badge>
+            </div>
+          )}
         </form>
       </div>
-    </div>
+    </Dialog>
   );
 };

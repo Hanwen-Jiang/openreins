@@ -3,6 +3,7 @@ import { FileEdit, FileText, Globe, Search, Terminal, Wrench } from "lucide-reac
 import type { TranscriptEvent } from "../types";
 import { MarkdownContent } from "../lib/markdown";
 import { ApprovalCard, type ApprovalDetail, type ApprovalRisk } from "./ui/approval-card-clean";
+import { Badge } from "./ui/badge-clean";
 import { MessageActions } from "./ui/message-actions-clean";
 import { Skeleton } from "./ui/shimmer-loader";
 import { ThinkingLoader } from "./ui/thinking-loader-clean";
@@ -12,6 +13,7 @@ interface Props {
   events: TranscriptEvent[];
   loading?: boolean;
   isRunning?: boolean;
+  showThinking?: boolean;
   onApprove: (approvalId: string, approved: boolean) => Promise<void> | void;
 }
 
@@ -25,7 +27,13 @@ type Segment =
   | { type: "event"; event: TranscriptEvent }
   | { type: "tool_group"; tools: MergedTool[] };
 
-export const SessionThread: React.FC<Props> = ({ events, loading = false, isRunning = false, onApprove }) => {
+export const SessionThread: React.FC<Props> = ({
+  events,
+  loading = false,
+  isRunning = false,
+  showThinking = true,
+  onApprove,
+}) => {
   const segments = useMemo(() => buildSegments(events), [events]);
 
   if (loading && events.length === 0) {
@@ -33,7 +41,7 @@ export const SessionThread: React.FC<Props> = ({ events, loading = false, isRunn
       <div
         aria-busy="true"
         aria-label="Loading conversation"
-        style={{ maxWidth: 800, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}
+        style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}
       >
         <div style={{ display: "flex", justifyContent: "flex-end" }}>
           <Skeleton width="42%" height={38} radius={14} />
@@ -56,10 +64,10 @@ export const SessionThread: React.FC<Props> = ({ events, loading = false, isRunn
   const hasRunningTool =
     lastSeg?.type === "tool_group" && lastSeg.tools.some((t) => t.tool_status === "running");
   const waitingApproval = lastSeg?.type === "event" && lastSeg.event.kind === "approval_request";
-  const showThinkingLoader = isRunning && !hasRunningTool && !waitingApproval;
+  const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval;
 
   return (
-    <div style={{ maxWidth: 800, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
       {segments.map((seg, i) => {
         if (seg.type === "tool_group") {
           if (seg.tools.length === 1) {
@@ -72,7 +80,7 @@ export const SessionThread: React.FC<Props> = ({ events, loading = false, isRunn
             <ToolCallGroup
               key={`tg_${i}`}
               label={buildGroupLabel(seg.tools)}
-              runningLabel="Using tools…"
+              runningLabel="Working…"
               defaultOpen={anyRunning || anyError}
             >
               {seg.tools.map((t, ti) => (
@@ -108,12 +116,10 @@ export const SessionThread: React.FC<Props> = ({ events, loading = false, isRunn
 
         if (ev.kind === "error") {
           return (
-            <div
-              key={`err_${i}`}
-              className="chip err"
-              style={{ alignSelf: "flex-start", padding: "8px 12px", whiteSpace: "pre-wrap", fontSize: 12.5 }}
-            >
-              {ev.content}
+            <div key={`err_${i}`} style={{ alignSelf: "flex-start", maxWidth: "100%" }}>
+              <Badge tone="danger" style={{ whiteSpace: "pre-wrap", padding: "6px 10px", height: "auto" }}>
+                {ev.content}
+              </Badge>
             </div>
           );
         }
@@ -135,7 +141,7 @@ export const SessionThread: React.FC<Props> = ({ events, loading = false, isRunn
         );
       })}
 
-      {showThinkingLoader && (
+      {shouldShowThinking && (
         <div>
           <ThinkingLoader phases={["Running agent", "Streaming output"]} size="sm" variant="pill" />
         </div>
@@ -261,7 +267,10 @@ function buildSegments(events: TranscriptEvent[]): Segment[] {
       continue;
     }
 
-    lastToolRef = null;
+    if (ev.kind === "thinking_summary") {
+      continue;
+    }
+
     segments.push({ type: "event", event: ev });
   }
 
@@ -271,25 +280,11 @@ function buildSegments(events: TranscriptEvent[]): Segment[] {
 function parseLooseArgs(raw?: string): Record<string, unknown> | string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === "null" || trimmed === "{}") return undefined;
+  if (!trimmed) return undefined;
   try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed === null) return undefined;
-    if (typeof parsed === "object" && !Array.isArray(parsed)) {
-      // Unwrap compact double-quoted string fields if any slipped through
-      const clean: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === "string" && v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
-          try {
-            clean[k] = JSON.parse(v);
-            continue;
-          } catch {
-            // keep original string
-          }
-        }
-        clean[k] = v;
-      }
-      return Object.keys(clean).length > 0 ? clean : undefined;
+    const obj = JSON.parse(trimmed);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      return obj as Record<string, unknown>;
     }
     return trimmed;
   } catch {
@@ -300,98 +295,55 @@ function parseLooseArgs(raw?: string): Record<string, unknown> | string | undefi
 function parseLooseValue(raw?: string): unknown {
   if (!raw) return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === "null") return undefined;
-  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return trimmed;
-    }
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return trimmed;
   }
-  return trimmed;
 }
 
 function toToolStatus(raw?: string): ToolCallStatus {
-  if (raw === "running") return "running";
   if (raw === "error") return "error";
-  return "success";
+  if (raw === "success") return "success";
+  return "running";
 }
 
 function pickToolIcon(name: string) {
   const n = name.toLowerCase();
-  if (n.includes("read") || n.includes("view") || n.includes("list")) return <FileText size={14} />;
-  if (n.includes("write") || n.includes("edit") || n.includes("replace") || n.includes("filechange"))
-    return <FileEdit size={14} />;
-  if (n.includes("cmd") || n.includes("command") || n.includes("bash") || n.includes("shell"))
-    return <Terminal size={14} />;
-  if (n.includes("search") || n.includes("grep") || n.includes("find") || n.includes("glob"))
-    return <Search size={14} />;
-  if (n.includes("web") || n.includes("fetch") || n.includes("http")) return <Globe size={14} />;
+  if (/read|view|open|file|cat/.test(n)) return <FileText size={14} />;
+  if (/edit|write|patch|replace/.test(n)) return <FileEdit size={14} />;
+  if (/run|cmd|bash|exec|shell|command|terminal/.test(n)) return <Terminal size={14} />;
+  if (/find|grep|search|list/.test(n)) return <Search size={14} />;
+  if (/web|url|fetch|browser|tavily/.test(n)) return <Globe size={14} />;
   return <Wrench size={14} />;
-}
-
-function shortPath(p: unknown): string {
-  if (typeof p !== "string" || !p) return "";
-  const norm = p.replace(/\\/g, "/");
-  const parts = norm.split("/").filter(Boolean);
-  if (parts.length <= 2) return parts.join("/");
-  return parts.slice(-2).join("/");
 }
 
 function summarizeToolCall(
   name: string,
   args: Record<string, unknown> | string | undefined,
   status: ToolCallStatus
-): string {
-  const n = name.toLowerCase();
-  const obj = typeof args === "object" && args !== null ? args : null;
-  const running = status === "running";
-
-  if (obj) {
-    const filePath = obj.Path ?? obj.path ?? obj.file_path ?? obj.AbsolutePath ?? obj.TargetFile;
-    if (n.includes("read") || n.includes("view_file")) {
-      const target = shortPath(filePath);
-      if (target) return `${running ? "Reading" : "Read"} ${target}`;
-    }
-    if (n.includes("write") || n.includes("edit") || n.includes("replace") || n.includes("filechange")) {
-      const target = shortPath(filePath);
-      if (target) return `${running ? "Editing" : "Edited"} ${target}`;
-    }
-    if (n.includes("command") || n.includes("bash") || n.includes("shell")) {
-      const cmd = obj.CommandLine ?? obj.command ?? obj.cmd;
-      if (typeof cmd === "string" && cmd.trim()) {
-        const oneLine = cmd.trim().replace(/\s+/g, " ");
-        return `$ ${oneLine.length > 68 ? oneLine.slice(0, 68) + "…" : oneLine}`;
-      }
-    }
-    if (n.includes("search") || n.includes("grep") || n.includes("glob") || n.includes("find")) {
-      const q = obj.query ?? obj.Query ?? obj.pattern ?? obj.Pattern ?? obj.PatternName;
-      if (typeof q === "string" && q.trim()) {
-        return `${running ? "Searching" : "Searched"} “${q.trim().slice(0, 48)}”`;
-      }
-    }
-    const firstStr = Object.values(obj).find((v) => typeof v === "string" && v.trim().length > 0) as string | undefined;
-    if (firstStr) {
-      const compact = firstStr.trim().replace(/\s+/g, " ");
-      return compact.length > 64 ? compact.slice(0, 64) + "…" : compact;
-    }
-  } else if (typeof args === "string" && args.trim()) {
-    const compact = args.trim().replace(/\s+/g, " ");
-    return compact.length > 64 ? compact.slice(0, 64) + "…" : compact;
+): string | undefined {
+  if (!args) return status === "running" ? undefined : name;
+  if (typeof args === "string") {
+    return args.length > 72 ? args.slice(0, 69) + "…" : args;
   }
-
-  return running ? `Running ${name}` : name;
+  const keys = ["CommandLine", "command", "cmd", "AbsolutePath", "TargetFile", "Path", "path", "query", "SearchPath", "url"];
+  for (const k of keys) {
+    const v = args[k];
+    if (typeof v === "string" && v.trim()) {
+      const s = v.trim();
+      return s.length > 72 ? s.slice(0, 69) + "…" : s;
+    }
+  }
+  return undefined;
 }
 
 function buildGroupLabel(tools: MergedTool[]): string {
-  const counts = new Map<string, number>();
-  for (const t of tools) {
-    const k = t.tool_name || "tool";
-    counts.set(k, (counts.get(k) || 0) + 1);
-  }
-  const summaryParts = Array.from(counts.entries())
-    .slice(0, 3)
-    .map(([k, cnt]) => (cnt > 1 ? `${k} ×${cnt}` : k));
-  const suffix = counts.size > 3 ? ` +${counts.size - 3}` : "";
-  return `Used ${tools.length} tools · ${summaryParts.join(", ")}${suffix}`;
+  const n = tools.length;
+  const allRead = tools.every((t) => /read|view|list|find|grep|search/i.test(t.tool_name || ""));
+  if (allRead) return `Inspected ${n} steps`;
+  const allCmd = tools.every((t) => /run|cmd|bash|exec|command|shell/i.test(t.tool_name || ""));
+  if (allCmd) return `Ran ${n} commands`;
+  return `Worked through ${n} tool calls`;
 }

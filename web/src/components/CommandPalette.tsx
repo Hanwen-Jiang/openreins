@@ -1,101 +1,174 @@
-import React, { useEffect, useState } from "react";
-import { FileText, Folder, Search, X } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Bot,
+  FileText,
+  Folder,
+  FolderGit2,
+  HardDrive,
+  Laptop,
+  Moon,
+  Sun,
+  Webhook,
+} from "lucide-react";
 import type { HostRPCClient } from "../lib/rpc";
 import type { SearchHit } from "../types";
+import { CommandMenu, type CommandGroup } from "./ui/command-menu-clean";
 
 interface Props {
   open: boolean;
   onClose: () => void;
   rpc: HostRPCClient | null;
   rootId: string;
+  theme: "dark" | "light";
   onSelectPath: (path: string, isDir: boolean) => void;
+  onNavigateTab: (tab: "workbench" | "harnesses" | "entries" | "roots") => void;
+  onOpenPair: () => void;
+  onToggleTheme: () => void;
+  onAskAssistant?: (prompt: string) => void;
 }
 
-export const CommandPalette: React.FC<Props> = ({ open, onClose, rpc, rootId, onSelectPath }) => {
-  const [query, setQuery] = useState("");
+export const CommandPalette: React.FC<Props> = ({
+  open,
+  onClose,
+  rpc,
+  rootId,
+  theme,
+  onSelectPath,
+  onNavigateTab,
+  onOpenPair,
+  onToggleTheme,
+  onAskAssistant,
+}) => {
   const [hits, setHits] = useState<SearchHit[]>([]);
-  const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     if (!open || !rpc || !rootId) return;
-    const t = window.setTimeout(async () => {
-      setLoading(true);
-      try {
-        const res = await rpc.call<{ hits: SearchHit[] }>("fs.search", {
-          root_id: rootId,
-          query,
-          limit: 40,
-        });
-        setHits(res.hits || []);
-      } catch {
-        setHits([]);
-      } finally {
-        setLoading(false);
-      }
-    }, 120);
-    return () => window.clearTimeout(t);
-  }, [open, query, rpc, rootId]);
+    let cancelled = false;
+    rpc
+      .call<{ hits: SearchHit[] }>("fs.search", {
+        root_id: rootId,
+        query: "",
+        limit: 80,
+      })
+      .then((res) => {
+        if (!cancelled) setHits(res.hits || []);
+      })
+      .catch(() => {
+        if (!cancelled) setHits([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, rpc, rootId]);
+
+  const groups: CommandGroup[] = useMemo(() => {
+    const base: CommandGroup[] = [
+      {
+        id: "suggestions",
+        label: "Quick Switch",
+        commands: [
+          {
+            id: "nav:harnesses",
+            label: "AI Harnesses & Sessions",
+            hint: "View",
+            icon: <Bot size={15} />,
+            keywords: "agent chat antigravity claude codex",
+          },
+          {
+            id: "nav:workbench",
+            label: "Files & Git Workbench",
+            hint: "View",
+            icon: <FolderGit2 size={15} />,
+            keywords: "code editor diff explorer",
+          },
+          {
+            id: "nav:entries",
+            label: "Entry Points & Feishu Bot",
+            hint: "View",
+            icon: <Webhook size={15} />,
+            keywords: "feishu webhook bot",
+          },
+          {
+            id: "nav:roots",
+            label: "Host Telemetry & Roots",
+            hint: "View",
+            icon: <HardDrive size={15} />,
+            keywords: "gpu vram cpu ram roots",
+          },
+          {
+            id: "act:pair",
+            label: "Pair New Workstation",
+            hint: "Device",
+            icon: <Laptop size={15} />,
+            keywords: "device add host code",
+          },
+        ],
+      },
+      {
+        id: "general",
+        label: "Workspace",
+        commands: [
+          {
+            id: "act:theme",
+            label: theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode",
+            hint: "Appearance",
+            icon: theme === "dark" ? <Sun size={15} /> : <Moon size={15} />,
+            keywords: "dark light theme appearance",
+          },
+        ],
+      },
+    ];
+
+    if (hits.length > 0) {
+      base.push({
+        id: "files",
+        label: "Workspace Files",
+        commands: hits.map((h) => ({
+          id: `file:${h.is_dir ? "d" : "f"}:${h.path}`,
+          label: h.name || h.path,
+          hint: h.is_dir ? "Folder" : `${h.path} · ${formatBytes(h.size)}`,
+          icon: h.is_dir ? <Folder size={15} /> : <FileText size={15} />,
+          keywords: h.path,
+        })),
+      });
+    }
+
+    return base;
+  }, [hits, theme]);
 
   if (!open) return null;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card wide" style={{ padding: 0, overflow: "hidden" }} onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", borderBottom: "1px solid var(--line)" }}>
-          <Search size={16} style={{ color: "var(--muted)" }} />
-          <input
-            autoFocus
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search files in active workspace root..."
-            style={{
-              flex: 1,
-              border: "none",
-              background: "transparent",
-              outline: "none",
-              fontSize: 13.5,
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") onClose();
-              if (e.key === "Enter" && hits.length > 0) {
-                onSelectPath(hits[0].path, hits[0].is_dir);
-                onClose();
-              }
-            }}
-          />
-          <button className="btn ghost icon-only" onClick={onClose} aria-label="Close">
-            <X size={15} />
-          </button>
-        </div>
-        <div style={{ maxHeight: 360, overflowY: "auto", padding: 6 }}>
-          {loading && <div style={{ padding: 12, color: "var(--muted)", fontSize: 12 }}>Searching...</div>}
-          {!loading && hits.length === 0 && (
-            <div style={{ padding: 14, color: "var(--muted)", fontSize: 12.5 }}>No matching files found.</div>
-          )}
-          {hits.map((h) => (
-            <button
-              key={h.path}
-              className="tree-row"
-              onClick={() => {
-                onSelectPath(h.path, h.is_dir);
-                onClose();
-              }}
-              style={{ justifyContent: "space-between", padding: "7px 10px" }}
-            >
-              <span style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                {h.is_dir ? <Folder size={14} style={{ color: "var(--accent)" }} /> : <FileText size={14} />}
-                <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {h.path}
-                </span>
-              </span>
-              {!h.is_dir && (
-                <span className="tabular mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-                  {formatBytes(h.size)}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
+    <div className="modal-backdrop" onClick={onClose} role="presentation">
+      <div
+        style={{ width: "100%", maxWidth: 600 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <CommandMenu
+          autoFocus
+          groups={groups}
+          placeholder="Search files, switch views, or ask an agent…"
+          onClose={onClose}
+          onRun={(id, q) => {
+            if (id === "ask-about" && q) {
+              onAskAssistant?.(q);
+              onClose();
+              return;
+            }
+            if (id === "nav:workbench") onNavigateTab("workbench");
+            else if (id === "nav:harnesses") onNavigateTab("harnesses");
+            else if (id === "nav:entries") onNavigateTab("entries");
+            else if (id === "nav:roots") onNavigateTab("roots");
+            else if (id === "act:pair") onOpenPair();
+            else if (id === "act:theme") onToggleTheme();
+            else if (id.startsWith("file:")) {
+              const kind = id.slice(5, 6);
+              const filePath = id.slice(7);
+              onSelectPath(filePath, kind === "d");
+            }
+            onClose();
+          }}
+        />
       </div>
     </div>
   );

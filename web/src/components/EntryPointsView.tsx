@@ -2,7 +2,15 @@ import React, { useEffect, useState } from "react";
 import { Copy, Eye, KeyRound, Play, Plus, RefreshCw, RotateCcw, Trash2, Webhook, X } from "lucide-react";
 import { apiFetch } from "../lib/rpc";
 import type { HostInfo, HostSummary } from "../types";
+import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
+import { CodeBlock } from "./ui/code-block-clean";
+import { Dialog } from "./ui/dialog-clean";
+import { EmptyState } from "./ui/empty-state-clean";
+import { Select } from "./ui/select-clean";
 import { SetupGuide, type SetupGroup } from "./ui/setup-guide-clean";
+import { Switch } from "./ui/switch-clean";
+import { Tooltip } from "./ui/tooltip-clean";
 
 interface EntryField {
   name: string;
@@ -52,7 +60,7 @@ const FEISHU_SETUP_GROUPS: SetupGroup[] = [
     id: "feishu-app",
     title: "1. Create a dedicated Feishu App (open.feishu.cn/app)",
     tasks: [
-      { id: "new-app", label: "Create a separate Self-Built App for OpenReins (do not reuse High-Order's running App ID)" },
+      { id: "new-app", label: "Create a separate Self-Built App for OpenReins (avoid sharing an App ID already bridged elsewhere)" },
       { id: "bot-cap", label: "Enable Bot capability & add im:message permissions" },
     ],
   },
@@ -69,7 +77,7 @@ const FEISHU_SETUP_GROUPS: SetupGroup[] = [
     title: "3. Connect & Enable in OpenReins",
     tasks: [
       { id: "fill-creds", label: "Paste App ID (cli_...) + App Secret below; leave optional fields blank to start" },
-      { id: "toggle-on", label: "Click Create Connection, then click Disabled -> Enabled in the table below" },
+      { id: "toggle-on", label: "Click Create Connection, then flip the status switch to Enabled in Configured Connections" },
     ],
   },
 ];
@@ -90,7 +98,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
   const [inspectEntry, setInspectEntry] = useState<EntryConnection | null>(null);
   const [triggers, setTriggers] = useState<any[]>([]);
   const [deliveries, setDeliveries] = useState<any[]>([]);
-  const [simText, setSimText] = useState("/reins #1 summarize git changes");
+  const [simText, setSimText] = useState("/reins help");
   const [simResult, setSimResult] = useState<any>(null);
   const [err, setErr] = useState("");
 
@@ -150,7 +158,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
         setOneTimeSecret(res.secret);
         setCreatedNote("");
       } else if (selectedKind === "feishu") {
-        setCreatedNote("Feishu connection created (Disabled). Click Disabled -> Enabled in the table below to start the host WebSocket.");
+        setCreatedNote("Feishu connection created (Disabled). Enable its switch in the table below to start the outbound WebSocket.");
       } else {
         setCreatedNote("Connection created (Disabled). Enable it below when ready.");
       }
@@ -160,10 +168,10 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
     }
   };
 
-  const toggleEnabled = async (c: EntryConnection) => {
+  const toggleEnabled = async (c: EntryConnection, next: boolean) => {
     await apiFetch(`/api/entries/${c.id}`, {
       method: "PATCH",
-      body: JSON.stringify({ enabled: !c.enabled }),
+      body: JSON.stringify({ enabled: next }),
     });
     await loadAll();
   };
@@ -211,35 +219,33 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
               Schema-driven external triggers (Feishu Card 2.0 WebSocket/Webhook, CI Webhooks, Telegram, Slack)
             </div>
           </div>
-          <button className="btn" onClick={loadAll}>
-            <RefreshCw size={13} /> Refresh
-          </button>
+          <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={loadAll}>
+            Refresh
+          </Button>
         </div>
 
-        {err && <div className="chip err">{err}</div>}
-        {createdNote && <div className="chip rw">{createdNote}</div>}
+        {err && <Badge tone="danger">{err}</Badge>}
+        {createdNote && <Badge tone="success">{createdNote}</Badge>}
 
         {/* Create Connection from Schema */}
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
             <Plus size={15} style={{ color: "var(--accent)" }} />
-            New Entry Point Connection (created disabled by default)
+            New Entry Point Connection
           </div>
 
-          <form onSubmit={createEntry} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+          <form onSubmit={createEntry} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+              <Select
+                label="Provider Kind"
+                options={schemas.map((s) => ({ value: s.name, label: s.label }))}
+                value={selectedKind}
+                onChange={(v) => setSelectedKind(v)}
+              />
               <div>
-                <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>Provider Kind</label>
-                <select className="select" style={{ width: "100%" }} value={selectedKind} onChange={(e) => setSelectedKind(e.target.value)}>
-                  {schemas.map((s) => (
-                    <option key={s.name} value={s.name}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>Connection Name</label>
+                <label style={{ fontSize: 12, color: "var(--text-2)", display: "block", marginBottom: 4 }}>
+                  Connection Name
+                </label>
                 <input
                   className="input"
                   style={{ width: "100%" }}
@@ -248,109 +254,111 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
                   onChange={(e) => setName(e.target.value)}
                 />
               </div>
-              <div>
-                <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>Target Workstation</label>
-                <select className="select" style={{ width: "100%" }} value={hostId} onChange={(e) => setHostId(e.target.value)}>
-                  {hosts.map((h) => (
-                    <option key={h.id} value={h.id}>
-                      {h.name} ({h.online ? "online" : "offline"})
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <Select
+                label="Target Workstation"
+                options={hosts.map((h) => ({
+                  value: h.id,
+                  label: h.name,
+                  description: h.online ? "Online" : "Offline",
+                }))}
+                value={hostId}
+                onChange={(v) => setHostId(v)}
+              />
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-              <div>
-                <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>Default Root</label>
-                <select className="select mono" style={{ width: "100%" }} value={rootId} onChange={(e) => setRootId(e.target.value)}>
-                  <option value="">(First host root)</option>
-                  {(hostInfo?.roots || []).map((r) => (
-                    <option key={r.id} value={r.id}>
-                      [{r.mode.toUpperCase()}] {r.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>Default Scope</label>
-                <select className="select mono" style={{ width: "100%" }} value={scope} onChange={(e) => setScope(e.target.value)}>
-                  {(hostInfo?.scopes || [{ name: "wsl" }]).map((s) => (
-                    <option key={s.name} value={s.name}>
-                      [{s.name}]
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>Default Harness</label>
-                <select className="select mono" style={{ width: "100%" }} value={harness} onChange={(e) => setHarness(e.target.value)}>
-                  <option value="antigravity">Antigravity</option>
-                  <option value="claude-code">Claude Code</option>
-                  <option value="codex">OpenAI Codex</option>
-                  <option value="dsh">DeepSeek Harness</option>
-                  <option value="opencode">OpenCode</option>
-                  <option value="codebuddy">WorkBuddy</option>
-                </select>
-              </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+              <Select
+                label="Default Root"
+                options={[
+                  { value: "", label: "(First host root)" },
+                  ...(hostInfo?.roots || []).map((r) => ({
+                    value: r.id,
+                    label: `[${r.mode.toUpperCase()}] ${r.name}`,
+                    description: r.path,
+                  })),
+                ]}
+                value={rootId}
+                onChange={(v) => setRootId(v)}
+              />
+              <Select
+                label="Default Scope"
+                options={(hostInfo?.scopes || [{ name: "wsl", display_name: "WSL" }]).map((s) => ({
+                  value: s.name,
+                  label: `[${s.name}]`,
+                }))}
+                value={scope}
+                onChange={(v) => setScope(v)}
+              />
+              <Select
+                label="Default Harness"
+                options={[
+                  { value: "antigravity", label: "Antigravity" },
+                  { value: "claude-code", label: "Claude Code" },
+                  { value: "codex", label: "OpenAI Codex" },
+                  { value: "dsh", label: "DeepSeek Harness" },
+                  { value: "opencode", label: "OpenCode" },
+                  { value: "codebuddy", label: "WorkBuddy" },
+                ]}
+                value={harness}
+                onChange={(v) => setHarness(v)}
+              />
             </div>
 
             {currentSchema && (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 10, paddingTop: 6, borderTop: "1px solid var(--line)" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(250px, 1fr))", gap: 12, paddingTop: 10, borderTop: "1px solid var(--line)" }}>
                 {currentSchema.fields
                   .filter((f) => !(selectedKind === "feishu" && f.name === "verification_token" && configDraft.channel_mode !== "webhook"))
                   .map((f) => (
-                  <div key={f.name}>
-                    <label style={{ fontSize: 11.5, color: "var(--text-2)", display: "block", marginBottom: 4 }}>
-                      {f.label} {f.required ? "*" : ""}
-                    </label>
-                    {f.type === "select" ? (
-                      <select
-                        className="select"
-                        style={{ width: "100%" }}
-                        value={String(configDraft[f.name] ?? f.default ?? "")}
-                        onChange={(e) => setConfigDraft((p) => ({ ...p, [f.name]: e.target.value }))}
-                      >
-                        {(f.options || []).map((o) => (
-                          <option key={o} value={o}>
-                            {o}
-                          </option>
-                        ))}
-                      </select>
-                    ) : f.type === "textarea" ? (
-                      <textarea
-                        className="textarea"
-                        rows={2}
-                        style={{ width: "100%" }}
-                        placeholder={f.placeholder}
-                        value={String(configDraft[f.name] ?? "")}
-                        onChange={(e) => setConfigDraft((p) => ({ ...p, [f.name]: e.target.value }))}
-                      />
-                    ) : (
-                      <input
-                        className="input"
-                        style={{ width: "100%" }}
-                        type={f.type === "password" ? "password" : f.type === "number" ? "number" : "text"}
-                        placeholder={f.placeholder}
-                        value={String(configDraft[f.name] ?? "")}
-                        onChange={(e) =>
-                          setConfigDraft((p) => ({
-                            ...p,
-                            [f.name]: f.type === "number" ? Number(e.target.value) : e.target.value,
-                          }))
-                        }
-                      />
-                    )}
-                    {f.help && <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{f.help}</div>}
-                  </div>
-                ))}
+                    <div key={f.name}>
+                      {f.type === "select" ? (
+                        <Select
+                          label={`${f.label}${f.required ? " *" : ""}`}
+                          hint={f.help}
+                          options={(f.options || []).map((o) => ({ value: o, label: o }))}
+                          value={String(configDraft[f.name] ?? f.default ?? "")}
+                          onChange={(val) => setConfigDraft((p) => ({ ...p, [f.name]: val }))}
+                        />
+                      ) : (
+                        <>
+                          <label style={{ fontSize: 12, color: "var(--text-2)", display: "block", marginBottom: 4 }}>
+                            {f.label} {f.required ? "*" : ""}
+                          </label>
+                          {f.type === "textarea" ? (
+                            <textarea
+                              className="textarea"
+                              rows={2}
+                              style={{ width: "100%" }}
+                              placeholder={f.placeholder}
+                              value={String(configDraft[f.name] ?? "")}
+                              onChange={(e) => setConfigDraft((p) => ({ ...p, [f.name]: e.target.value }))}
+                            />
+                          ) : (
+                            <input
+                              className="input"
+                              style={{ width: "100%" }}
+                              type={f.type === "password" ? "password" : f.type === "number" ? "number" : "text"}
+                              placeholder={f.placeholder}
+                              value={String(configDraft[f.name] ?? "")}
+                              onChange={(e) =>
+                                setConfigDraft((p) => ({
+                                  ...p,
+                                  [f.name]: f.type === "number" ? Number(e.target.value) : e.target.value,
+                                }))
+                              }
+                            />
+                          )}
+                          {f.help && <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>{f.help}</div>}
+                        </>
+                      )}
+                    </div>
+                  ))}
               </div>
             )}
 
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button className="btn primary" type="submit" disabled={!name.trim() || !hostId}>
+              <Button variant="primary" type="submit" disabled={!name.trim() || !hostId}>
                 Create Connection
-              </button>
+              </Button>
             </div>
           </form>
         </div>
@@ -364,12 +372,17 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
 
         {/* Connections Table */}
         <div className="card">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, marginBottom: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, marginBottom: 12 }}>
             <Webhook size={16} style={{ color: "var(--accent)" }} />
-            Configured Connections ({entries.length})
+            Configured Connections
+            <Badge count={entries.length} tone="neutral" />
           </div>
           {entries.length === 0 ? (
-            <div style={{ color: "var(--muted)", fontSize: 12.5 }}>No entry points created yet.</div>
+            <EmptyState
+              bare
+              title="No entry points created yet"
+              text="Add a Feishu bot or Webhook trigger above to dispatch tasks remotely."
+            />
           ) : (
             <table className="data-table">
               <thead>
@@ -377,8 +390,8 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
                   <th>Name</th>
                   <th>Kind</th>
                   <th>Route</th>
-                  <th>Webhook URL</th>
-                  <th>Status</th>
+                  <th>Transport / Endpoint</th>
+                  <th>Enabled</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -387,38 +400,65 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
                   <tr key={c.id}>
                     <td style={{ fontWeight: 550 }}>{c.name}</td>
                     <td>
-                      <span className="chip mono">{c.kind}</span>
+                      <Badge tone="neutral">{c.kind}</Badge>
                     </td>
                     <td className="mono" style={{ fontSize: 11.5 }}>
                       {c.harness || "antigravity"} · [{c.scope || "wsl"}]
                     </td>
-                    <td className="mono" style={{ fontSize: 11, color: "var(--muted)", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <td
+                      className="mono"
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--muted)",
+                        maxWidth: 260,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
                       {c.kind === "feishu" && c.config?.channel_mode !== "webhook"
-                        ? "WebSocket Outbound (no webhook needed)"
+                        ? "WebSocket Outbound"
                         : c.webhook_url}
                     </td>
                     <td>
-                      <button
-                        className={`chip ${c.enabled ? "rw" : ""}`}
-                        style={{ cursor: "pointer" }}
-                        onClick={() => toggleEnabled(c)}
-                      >
-                        {c.enabled ? "Enabled" : "Disabled"}
-                      </button>
+                      <Switch
+                        size="sm"
+                        aria-label={`Toggle ${c.name}`}
+                        checked={c.enabled}
+                        onChange={(e) => toggleEnabled(c, e.target.checked)}
+                      />
                     </td>
                     <td>
                       <div style={{ display: "flex", gap: 4 }}>
-                        <button className="btn icon-only" title="Inspect & Simulate" onClick={() => openInspector(c)}>
-                          <Eye size={13} />
-                        </button>
+                        <Tooltip content="Inspect & Simulate">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Inspect ${c.name}`}
+                            icon={<Eye size={13} />}
+                            onClick={() => openInspector(c)}
+                          />
+                        </Tooltip>
                         {c.kind !== "feishu" && (
-                          <button className="btn icon-only" title="Rotate Webhook Bearer Secret" onClick={() => rotateSecret(c.id)}>
-                            <KeyRound size={13} />
-                          </button>
+                          <Tooltip content="Rotate Webhook Bearer Secret">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Rotate secret for ${c.name}`}
+                              icon={<KeyRound size={13} />}
+                              onClick={() => rotateSecret(c.id)}
+                            />
+                          </Tooltip>
                         )}
-                        <button className="btn danger icon-only" title="Delete" onClick={() => deleteEntry(c.id)}>
-                          <Trash2 size={13} />
-                        </button>
+                        <Tooltip content="Delete connection">
+                          <Button
+                            variant="destructive"
+                            size="sm"
+                            aria-label={`Delete ${c.name}`}
+                            icon={<Trash2 size={13} />}
+                            onClick={() => deleteEntry(c.id)}
+                          />
+                        </Tooltip>
                       </div>
                     </td>
                   </tr>
@@ -432,28 +472,32 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
         {inspectEntry && (
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <div style={{ fontWeight: 600 }}>
-                Inspector · {inspectEntry.name} ({inspectEntry.kind})
+              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                Inspector · {inspectEntry.name}
+                <Badge tone="neutral">{inspectEntry.kind}</Badge>
               </div>
-              <button className="btn ghost icon-only" onClick={() => setInspectEntry(null)}>
-                <X size={15} />
-              </button>
+              <Button variant="ghost" size="sm" aria-label="Close inspector" icon={<X size={15} />} onClick={() => setInspectEntry(null)} />
             </div>
 
             <div style={{ display: "flex", gap: 8 }}>
               <input className="input mono" style={{ flex: 1 }} value={simText} onChange={(e) => setSimText(e.target.value)} />
-              <button className="btn primary" onClick={runSimulate}>
-                <Play size={13} /> Simulate &amp; Preview Card 2.0
-              </button>
+              <Button variant="primary" size="sm" icon={<Play size={13} />} onClick={runSimulate}>
+                Simulate &amp; Preview Card 2.0
+              </Button>
             </div>
 
             {simResult && (
-              <pre className="mono" style={{ margin: 0, padding: 10, borderRadius: 8, background: "var(--page)", border: "1px solid var(--line)", fontSize: 11.5, overflow: "auto", maxHeight: 240 }}>
-                {JSON.stringify(simResult, null, 2)}
-              </pre>
+              <CodeBlock
+                language="json"
+                filename="Simulated Dispatch & Card 2.0 Payload"
+                code={JSON.stringify(simResult, null, 2)}
+                maxHeight={260}
+              />
             )}
 
-            <div style={{ fontSize: 12, fontWeight: 600 }}>Recent Triggers ({triggers.length}) &amp; Deliveries ({deliveries.length})</div>
+            <div style={{ fontSize: 12, fontWeight: 600 }}>
+              Recent Triggers ({triggers.length}) &amp; Deliveries ({deliveries.length})
+            </div>
             {triggers.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--muted)" }}>No triggers recorded yet.</div>
             ) : (
@@ -471,7 +515,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
                     <tr key={t.id}>
                       <td className="mono">{t.id}</td>
                       <td>
-                        <span className="chip mono">{t.state}</span>
+                        <Badge tone="neutral">{t.state}</Badge>
                       </td>
                       <td className="mono">{t.source_ref}</td>
                       <td style={{ color: "var(--muted)" }}>{t.reason || "—"}</td>
@@ -496,12 +540,12 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
                       <td className="mono">{d.id}</td>
                       <td className="mono">{d.phase}</td>
                       <td>
-                        <span className="chip mono">{d.state}</span>
+                        <Badge tone="neutral">{d.state}</Badge>
                       </td>
                       <td>
-                        <button className="btn" style={{ height: 24 }} onClick={() => replayDelivery(inspectEntry.id, d.id)}>
-                          <RotateCcw size={11} /> Replay
-                        </button>
+                        <Button variant="secondary" size="sm" icon={<RotateCcw size={11} />} onClick={() => replayDelivery(inspectEntry.id, d.id)}>
+                          Replay
+                        </Button>
                       </td>
                     </tr>
                   ))}
@@ -512,28 +556,30 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
         )}
       </div>
 
-      {oneTimeSecret && (
-        <div className="modal-backdrop" onClick={() => setOneTimeSecret("")}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ fontWeight: 650, fontSize: 15 }}>One-Time Webhook Bearer Secret</div>
-            <div style={{ fontSize: 12.5, color: "var(--text-2)" }}>
-              Copy this secret now. For security, it will never be shown again.
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input className="input mono" readOnly value={oneTimeSecret} style={{ flex: 1 }} />
-              <button
-                className="btn primary"
-                onClick={() => navigator.clipboard?.writeText(oneTimeSecret)}
-              >
-                <Copy size={13} /> Copy
-              </button>
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button className="btn" onClick={() => setOneTimeSecret("")}>Done</button>
-            </div>
-          </div>
+      <Dialog
+        open={Boolean(oneTimeSecret)}
+        onOpenChange={(next) => {
+          if (!next) setOneTimeSecret("");
+        }}
+        title="One-Time Webhook Bearer Secret"
+        description="Copy this secret now. For security, it will never be shown again."
+        footer={
+          <Button variant="primary" onClick={() => setOneTimeSecret("")}>
+            Done
+          </Button>
+        }
+      >
+        <div style={{ display: "flex", gap: 8 }}>
+          <input className="input mono" readOnly value={oneTimeSecret} style={{ flex: 1 }} />
+          <Button
+            variant="secondary"
+            icon={<Copy size={13} />}
+            onClick={() => navigator.clipboard?.writeText(oneTimeSecret)}
+          >
+            Copy
+          </Button>
         </div>
-      )}
+      </Dialog>
     </div>
   );
 };

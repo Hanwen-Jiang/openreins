@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import { KeyRound, ShieldCheck } from "lucide-react";
 import { apiFetch } from "../lib/rpc";
+import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
 
 interface Props {
   oauthProviders: string[];
@@ -35,17 +37,18 @@ export const AuthGate: React.FC<Props> = ({ oauthProviders, onAuthenticated }) =
 
   return (
     <div style={{ display: "grid", placeItems: "center", height: "100%", padding: 24 }}>
-      <div className="modal-card" style={{ maxWidth: 420 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <div className="card" style={{ width: "100%", maxWidth: 420, display: "flex", flexDirection: "column", gap: 16 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <div
             style={{
-              width: 36,
-              height: 36,
+              width: 38,
+              height: 38,
               borderRadius: 10,
               background: "var(--accent-soft)",
               color: "var(--accent)",
               display: "grid",
               placeItems: "center",
+              flexShrink: 0,
             }}
           >
             <ShieldCheck size={20} />
@@ -68,25 +71,31 @@ export const AuthGate: React.FC<Props> = ({ oauthProviders, onAuthenticated }) =
               className="input"
               type="password"
               autoFocus
+              aria-label="Enter REINS_ACCESS_KEY"
               placeholder="Enter REINS_ACCESS_KEY"
               value={accessKey}
               onChange={(e) => setAccessKey(e.target.value)}
               style={{ flex: 1 }}
             />
-            <button className="btn primary" type="submit" disabled={loading || !accessKey.trim()}>
-              <KeyRound size={14} />
-              {loading ? "Verifying" : "Sign in"}
-            </button>
+            <Button
+              variant="primary"
+              type="submit"
+              loading={loading}
+              disabled={!accessKey.trim()}
+              icon={<KeyRound size={14} />}
+            >
+              Sign in
+            </Button>
           </div>
           {err && (
-            <div className="chip err" style={{ alignSelf: "flex-start" }}>
-              {err}
+            <div>
+              <Badge tone="danger">{err}</Badge>
             </div>
           )}
         </form>
 
         {oauthProviders.length > 0 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 6, borderTop: "1px solid var(--line)" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 10, borderTop: "1px solid var(--line)" }}>
             <div style={{ fontSize: 11.5, color: "var(--muted)" }}>Or sign in with OAuth</div>
             <div style={{ display: "flex", gap: 8 }}>
               {oauthProviders.includes("github") && (

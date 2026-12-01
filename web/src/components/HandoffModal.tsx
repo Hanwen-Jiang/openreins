@@ -1,6 +1,10 @@
-import React, { useState } from "react";
-import { ArrowRightLeft, X } from "lucide-react";
+import React, { useEffect, useState } from "react";
 import type { HarnessProbe, ScopeInfo, WorkspaceRoot } from "../types";
+import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
+import { Dialog } from "./ui/dialog-clean";
+import { SegmentedControl } from "./ui/segmented-control-clean";
+import { Select } from "./ui/select-clean";
 
 interface Props {
   open: boolean;
@@ -41,10 +45,12 @@ export const HandoffModal: React.FC<Props> = ({
   const [instruction, setInstruction] = useState("Review recent changes and verify edge cases.");
   const [busy, setBusy] = useState(false);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (defaultRootId) setRootId(defaultRootId);
+  }, [defaultRootId]);
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     setBusy(true);
     try {
       await onSubmit({
@@ -60,101 +66,99 @@ export const HandoffModal: React.FC<Props> = ({
     }
   };
 
+  const harnessOptions = harnesses.map((h) => ({
+    value: h.id,
+    label: h.name,
+    description: h.installed ? `Tier ${h.tier}` : "Not detected on host",
+  }));
+
+  const scopeOptions = scopes.map((s) => ({
+    value: s.name,
+    label: s.display_name || s.name,
+    description: s.os,
+  }));
+
+  const rootOptions = roots.map((r) => ({
+    value: r.id,
+    label: r.name,
+    description: `${r.mode.toUpperCase()} · ${r.path}`,
+  }));
+
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 15 }}>
-            <ArrowRightLeft size={16} style={{ color: "var(--accent)" }} />
-            Cross-Harness Handoff
-          </div>
-          <button className="btn ghost icon-only" onClick={onClose}>
-            <X size={15} />
-          </button>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      title="Cross-Harness Handoff"
+      description={
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          Transfers context &amp; live Git diff from <Badge tone="purple">{sourceHarness}</Badge>
+          <span className="mono">{sourceSessionId.slice(0, 8)}</span>
+          <Badge>{sourceScope}</Badge>
+        </span>
+      }
+      footer={
+        <>
+          <Button type="button" variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" form="handoff-form" variant="primary" loading={busy}>
+            Run Handoff
+          </Button>
+        </>
+      }
+    >
+      <form id="handoff-form" onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <Select
+            label="Target Harness"
+            options={harnessOptions}
+            value={targetHarness}
+            onChange={(val) => setTargetHarness(val)}
+          />
+          <Select
+            label="Target Scope"
+            options={scopeOptions}
+            value={targetScope}
+            onChange={(val) => setTargetScope(val)}
+          />
         </div>
 
-        <div style={{ fontSize: 12.5, color: "var(--text-2)" }}>
-          Packages recent conversation digest from{" "}
-          <span className="chip mono">{sourceHarness}</span> ({sourceSessionId.slice(0, 8)} · {sourceScope}) plus live
-          Git status &amp; unified diff into the target harness.
+        <Select
+          label="Workspace Root"
+          options={rootOptions}
+          value={rootId}
+          onChange={(val) => setRootId(val)}
+        />
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <span style={{ fontSize: 12, fontWeight: 500, color: "var(--text-2)" }}>Handoff Mode</span>
+          <SegmentedControl
+            aria-label="Handoff Mode"
+            value={mode}
+            onChange={(v) => setMode(v)}
+            options={[
+              { value: "review", label: "Review & Critique" },
+              { value: "continue", label: "Continue Coding" },
+            ]}
+          />
         </div>
 
-        <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <div>
-              <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>
-                Target Harness
-              </label>
-              <select className="select" style={{ width: "100%" }} value={targetHarness} onChange={(e) => setTargetHarness(e.target.value)}>
-                {harnesses.map((h) => (
-                  <option key={h.id} value={h.id}>
-                    {h.name} {h.installed ? "" : "(not detected)"}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>
-                Target Scope
-              </label>
-              <select className="select mono" style={{ width: "100%" }} value={targetScope} onChange={(e) => setTargetScope(e.target.value)}>
-                {scopes.map((s) => (
-                  <option key={s.name} value={s.name}>
-                    [{s.name}]
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 130px", gap: 8 }}>
-            <div>
-              <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>
-                Workspace Root (Git diff source)
-              </label>
-              <select className="select mono" style={{ width: "100%" }} value={rootId} onChange={(e) => setRootId(e.target.value)}>
-                {roots.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    [{r.mode.toUpperCase()}] {r.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>
-                Mode
-              </label>
-              <select className="select" style={{ width: "100%" }} value={mode} onChange={(e) => setMode(e.target.value as "review" | "continue")}>
-                <option value="review">Review</option>
-                <option value="continue">Continue</option>
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label style={{ fontSize: 11.5, color: "var(--muted)", display: "block", marginBottom: 4 }}>
-              Handoff Instruction
-            </label>
-            <textarea
-              className="textarea"
-              rows={3}
-              style={{ width: "100%", resize: "vertical" }}
-              value={instruction}
-              onChange={(e) => setInstruction(e.target.value)}
-            />
-          </div>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="submit" className="btn primary" disabled={busy}>
-              <ArrowRightLeft size={13} />
-              {busy ? "Launching..." : "Start Handoff Run"}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        <div>
+          <label htmlFor="handoff-instruction" style={{ fontSize: 12, color: "var(--text-2)", display: "block", marginBottom: 5 }}>
+            Instruction
+          </label>
+          <textarea
+            id="handoff-instruction"
+            className="textarea"
+            rows={3}
+            style={{ width: "100%", resize: "vertical" }}
+            value={instruction}
+            onChange={(e) => setInstruction(e.target.value)}
+          />
+        </div>
+      </form>
+    </Dialog>
   );
 };

@@ -1,9 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Download, FileCode2, Lock, Save, ShieldAlert } from "lucide-react";
+import { Download, Lock, Save, ShieldAlert } from "lucide-react";
 import type { HostRPCClient } from "../lib/rpc";
 import type { ReadResult } from "../types";
 import { MarkdownContent } from "../lib/markdown";
 import { formatBytes } from "./CommandPalette";
+import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
+import { CodeBlock } from "./ui/code-block-clean";
+import { EmptyState } from "./ui/empty-state-clean";
+import { SegmentedControl } from "./ui/segmented-control-clean";
 
 interface Props {
   rpc: HostRPCClient | null;
@@ -108,14 +113,12 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
 
   if (!file) {
     return (
-      <div className="editor-pane" style={{ justifyContent: "center", alignItems: "center", color: "var(--muted)" }}>
-        <div style={{ textAlign: "center", maxWidth: 340 }}>
-          <FileCode2 size={28} style={{ opacity: 0.45, marginBottom: 8 }} />
-          <div style={{ fontWeight: 550, color: "var(--text-2)" }}>Select a file to inspect or edit</div>
-          <div style={{ fontSize: 12, marginTop: 4 }}>
-            Press <span className="chip mono">⌘K</span> to search files across the selected workspace root.
-          </div>
-        </div>
+      <div className="editor-pane" style={{ justifyContent: "center", alignItems: "center" }}>
+        <EmptyState
+          bare
+          title="Select a file to inspect"
+          text="Browse the workspace tree on the left or press ⌘K to jump directly to any file."
+        />
       </div>
     );
   }
@@ -129,38 +132,44 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
           <span className="mono" style={{ fontSize: 12.5, fontWeight: 550, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {file.path}
           </span>
-          <span className="chip tabular mono">{formatBytes(file.size)}</span>
+          <Badge tone="neutral">{formatBytes(file.size)}</Badge>
           {!file.writable && file.encoding === "utf8" && (
-            <span className="chip ro">
-              <Lock size={11} />
+            <Badge tone="warning" icon={<Lock size={10} />}>
               Read-only
-            </span>
+            </Badge>
           )}
-          {dirty && <span className="chip accent">Modified</span>}
-          {saveNote && <span className="chip">{saveNote}</span>}
+          {dirty && <Badge tone="info">Modified</Badge>}
+          {saveNote && <Badge tone={saveNote === "Saved" ? "success" : "danger"}>{saveNote}</Badge>}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {(file.kind === "markdown" || parsedTable) && (
-            <div className="segmented">
-              <button className={viewMode === "primary" ? "active" : ""} onClick={() => setViewMode("primary")}>
-                {file.kind === "markdown" ? "Preview" : "Table"}
-              </button>
-              <button className={viewMode === "raw" ? "active" : ""} onClick={() => setViewMode("raw")}>
-                Source
-              </button>
-            </div>
+            <SegmentedControl
+              size="sm"
+              aria-label="File view mode"
+              value={viewMode}
+              onChange={(v) => setViewMode(v)}
+              options={[
+                { value: "primary", label: file.kind === "markdown" ? "Preview" : "Table" },
+                { value: "raw", label: "Source" },
+              ]}
+            />
           )}
           {file.writable && file.encoding === "utf8" && (
-            <button className="btn primary" disabled={!dirty || saving} onClick={saveFile}>
-              <Save size={13} />
-              {saving ? "Saving..." : "Save"}
-            </button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={saving}
+              disabled={!dirty}
+              icon={<Save size={13} />}
+              onClick={saveFile}
+            >
+              Save
+            </Button>
           )}
-          <button className="btn" onClick={downloadFile} title="Download file">
-            <Download size={13} />
+          <Button variant="secondary" size="sm" icon={<Download size={13} />} onClick={downloadFile}>
             Download
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -173,7 +182,7 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
               style={{
                 maxWidth: "100%",
                 maxHeight: "100%",
-                borderRadius: 10,
+                borderRadius: 12,
                 border: "1px solid var(--line)",
                 background: "var(--surface)",
               }}
@@ -183,18 +192,18 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
           <div style={{ display: "grid", placeItems: "center", height: "100%", padding: 24 }}>
             <div className="card" style={{ maxWidth: 440, width: "100%", display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ fontWeight: 600 }}>{file.name}</div>
-              <div className="chip" style={{ alignSelf: "flex-start" }}>
-                {file.kind.toUpperCase()} · {file.mime_type}
+              <div>
+                <Badge tone="neutral">{file.kind.toUpperCase()} · {file.mime_type}</Badge>
               </div>
               <div className="mono tabular" style={{ fontSize: 12, color: "var(--text-2)" }}>
                 Size: {formatBytes(file.size)}
                 <br />
-                SHA-256: {file.sha256.slice(0, 16)}...
+                SHA-256: {file.sha256.slice(0, 16)}…
               </div>
               <div>
-                <button className="btn primary" onClick={downloadFile}>
-                  <Download size={13} /> Download File
-                </button>
+                <Button variant="primary" size="sm" icon={<Download size={13} />} onClick={downloadFile}>
+                  Download File
+                </Button>
               </div>
             </div>
           </div>
@@ -227,29 +236,34 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
               </tbody>
             </table>
           </div>
-        ) : (
+        ) : file.writable ? (
           <div className="code-editor-wrap">
             <div className="line-gutter tabular" aria-hidden="true">
               {lines.map((_, i) => (
                 <div key={i}>{i + 1}</div>
               ))}
             </div>
-            {file.writable ? (
-              <textarea
-                className="code-textarea"
-                spellCheck={false}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-                    e.preventDefault();
-                    saveFile();
-                  }
-                }}
-              />
-            ) : (
-              <pre className="code-pre">{draft}</pre>
-            )}
+            <textarea
+              className="code-textarea"
+              spellCheck={false}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                  e.preventDefault();
+                  saveFile();
+                }
+              }}
+            />
+          </div>
+        ) : (
+          <div style={{ padding: 16 }}>
+            <CodeBlock
+              filename={file.path}
+              language={file.language || file.path.split(".").pop()}
+              code={draft}
+              showLineNumbers
+            />
           </div>
         )}
       </div>

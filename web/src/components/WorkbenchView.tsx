@@ -1,10 +1,9 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ChevronDown,
-  ChevronRight,
   FilePlus,
   FileText,
   Folder,
+  FolderOpen,
   FolderPlus,
   Lock,
   RefreshCw,
@@ -15,6 +14,12 @@ import type { HostRPCClient } from "../lib/rpc";
 import type { FileEntry, HostInfo, ReadResult, WorkspaceRoot } from "../types";
 import { FileViewer } from "./FileViewer";
 import { GitPanel } from "./GitPanel";
+import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
+import { EmptyState } from "./ui/empty-state-clean";
+import { Select } from "./ui/select-clean";
+import { Tooltip } from "./ui/tooltip-clean";
+import { TreeView, type TreeNode } from "./ui/tree-view-clean";
 
 interface Props {
   rpc: HostRPCClient | null;
@@ -37,7 +42,7 @@ export const WorkbenchView: React.FC<Props> = ({
   const activeRoot: WorkspaceRoot | undefined = roots.find((r) => r.id === activeRootId) || roots[0];
 
   const [dirMap, setDirMap] = useState<Record<string, FileEntry[]>>({});
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState<string[]>([]);
   const [currentDir, setCurrentDir] = useState<string>(".");
   const [activeFile, setActiveFile] = useState<ReadResult | null>(null);
   const [fileError, setFileError] = useState("");
@@ -60,7 +65,7 @@ export const WorkbenchView: React.FC<Props> = ({
 
   useEffect(() => {
     setDirMap({});
-    setExpanded({ ".": true });
+    setExpanded([]);
     setCurrentDir(".");
     setActiveFile(null);
     setFileError("");
@@ -88,7 +93,7 @@ export const WorkbenchView: React.FC<Props> = ({
     if (!selectedJumpPath || !activeRoot) return;
     if (selectedJumpPath.isDir) {
       setCurrentDir(selectedJumpPath.path);
-      setExpanded((prev) => ({ ...prev, [selectedJumpPath.path]: true }));
+      setExpanded((prev) => (prev.includes(selectedJumpPath.path) ? prev : [...prev, selectedJumpPath.path]));
       loadDir(selectedJumpPath.path);
     } else {
       const parent = selectedJumpPath.path.includes("/")
@@ -98,17 +103,6 @@ export const WorkbenchView: React.FC<Props> = ({
       openFile(selectedJumpPath.path);
     }
   }, [selectedJumpPath]);
-
-  const toggleDir = (relPath: string) => {
-    setCurrentDir(relPath);
-    setExpanded((prev) => {
-      const next = !prev[relPath];
-      if (next && !dirMap[relPath]) {
-        loadDir(relPath);
-      }
-      return { ...prev, [relPath]: next };
-    });
-  };
 
   const submitCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -143,119 +137,120 @@ export const WorkbenchView: React.FC<Props> = ({
     await loadDir(currentDir);
   };
 
+  const treeNodes: TreeNode[] = useMemo(() => {
+    const mapEntries = (relDir: string): TreeNode[] => {
+      const list = dirMap[relDir] || [];
+      return list.map((item) => {
+        if (item.is_dir) {
+          return {
+            id: item.path,
+            label: item.name,
+            icon: <Folder size={14} style={{ color: "var(--accent)" }} />,
+            openIcon: <FolderOpen size={14} style={{ color: "var(--accent)" }} />,
+            children: mapEntries(item.path),
+          };
+        }
+        return {
+          id: item.path,
+          label: item.name,
+          icon: item.sensitive ? (
+            <Lock size={13} style={{ color: "var(--warn)" }} />
+          ) : (
+            <FileText size={13} />
+          ),
+        };
+      });
+    };
+    return mapEntries(".");
+  }, [dirMap]);
+
   if (!activeRoot) {
     return (
       <div className="page-scroll">
-        <div className="card" style={{ maxWidth: 520, margin: "40px auto", textAlign: "center" }}>
-          <div style={{ fontWeight: 600, fontSize: 15 }}>No workspace roots configured</div>
-          <div style={{ color: "var(--muted)", marginTop: 6, fontSize: 12.5 }}>
-            Add an authorized folder in <strong>Host &amp; Roots</strong> (e.g.{" "}
-            <span className="mono">/mnt/e/workspace</span> as <span className="chip rw">rw</span>).
-          </div>
-        </div>
+        <EmptyState
+          tall
+          title="No workspace roots configured"
+          text="Authorize a project folder in Host & Roots to browse files, edit code, and inspect Git diffs."
+        />
       </div>
     );
   }
 
-  const renderTree = (relDir: string, depth: number) => {
-    const list = dirMap[relDir] || [];
-    return list.map((item) => {
-      const isOpen = !!expanded[item.path];
-      const isSel = activeFile?.path === item.path;
-      return (
-        <React.Fragment key={item.path}>
-          <button
-            className={`tree-row ${isSel ? "active" : ""}`}
-            style={{ paddingLeft: 8 + depth * 14 }}
-            onClick={() => (item.is_dir ? toggleDir(item.path) : openFile(item.path))}
-          >
-            {item.is_dir ? (
-              isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />
-            ) : (
-              <span style={{ width: 13 }} />
-            )}
-            {item.is_dir ? (
-              <Folder size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            ) : item.sensitive ? (
-              <Lock size={13} style={{ color: "var(--warn)", flexShrink: 0 }} />
-            ) : (
-              <FileText size={13} style={{ flexShrink: 0 }} />
-            )}
-            <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12 }}>
-              {item.name}
-            </span>
-          </button>
-          {item.is_dir && isOpen && renderTree(item.path, depth + 1)}
-        </React.Fragment>
-      );
-    });
-  };
-
   const rw = activeRoot.mode === "rw";
+  const rootOptions = roots.map((r) => ({
+    value: r.id,
+    label: r.name,
+    description: `${r.mode.toUpperCase()} · ${r.path}`,
+  }));
 
   return (
     <div className="workbench-split">
       <div className="tree-pane">
         <div className="tree-header">
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <select
-              className="select mono"
-              value={activeRoot.id}
-              onChange={(e) => onSelectRoot(e.target.value)}
-              style={{ flex: 1, minWidth: 0, fontSize: 12 }}
-            >
-              {roots.map((r) => (
-                <option key={r.id} value={r.id}>
-                  [{r.mode.toUpperCase()}] {r.name}
-                </option>
-              ))}
-            </select>
-            <span className={`chip ${rw ? "rw" : "ro"} mono`}>{activeRoot.mode.toUpperCase()}</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <Select
+                size="sm"
+                aria-label="Workspace root"
+                options={rootOptions}
+                value={activeRoot.id}
+                onChange={(val) => onSelectRoot(val)}
+              />
+            </div>
+            <Badge tone={rw ? "success" : "warning"}>{activeRoot.mode.toUpperCase()}</Badge>
           </div>
 
-          <div className="mono" style={{ fontSize: 11, color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={activeRoot.path}>
+          <div
+            className="mono"
+            style={{ fontSize: 11, color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+            title={activeRoot.path}
+          >
             {activeRoot.path}
           </div>
 
           <div style={{ display: "flex", gap: 4 }}>
-            <button className="btn" style={{ flex: 1, height: 27, fontSize: 12 }} onClick={onOpenSearch}>
-              <Search size={12} /> Search <span className="mono" style={{ fontSize: 10.5, opacity: 0.7 }}>⌘K</span>
-            </button>
-            <button
-              className="btn icon-only"
-              style={{ height: 27, width: 27 }}
-              title="New file"
-              disabled={!rw}
-              onClick={() => setCreating("file")}
-            >
-              <FilePlus size={13} />
-            </button>
-            <button
-              className="btn icon-only"
-              style={{ height: 27, width: 27 }}
-              title="New folder"
-              disabled={!rw}
-              onClick={() => setCreating("dir")}
-            >
-              <FolderPlus size={13} />
-            </button>
-            <button
-              className="btn icon-only"
-              style={{ height: 27, width: 27 }}
-              title="Upload file"
-              disabled={!rw}
-              onClick={() => uploadInputRef.current?.click()}
-            >
-              <Upload size={13} />
-            </button>
-            <button
-              className="btn icon-only"
-              style={{ height: 27, width: 27 }}
-              title="Refresh tree"
-              onClick={() => loadDir(currentDir)}
-            >
-              <RefreshCw size={12} />
-            </button>
+            <Button variant="secondary" size="sm" style={{ flex: 1 }} icon={<Search size={12} />} onClick={onOpenSearch}>
+              Search <span className="mono" style={{ fontSize: 10.5, opacity: 0.7 }}>⌘K</span>
+            </Button>
+            <Tooltip content="New file">
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<FilePlus size={13} />}
+                disabled={!rw}
+                aria-label="New file"
+                onClick={() => setCreating("file")}
+              />
+            </Tooltip>
+            <Tooltip content="New folder">
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<FolderPlus size={13} />}
+                disabled={!rw}
+                aria-label="New folder"
+                onClick={() => setCreating("dir")}
+              />
+            </Tooltip>
+            <Tooltip content="Upload file">
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<Upload size={13} />}
+                disabled={!rw}
+                aria-label="Upload file"
+                onClick={() => uploadInputRef.current?.click()}
+              />
+            </Tooltip>
+            <Tooltip content="Refresh tree">
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<RefreshCw size={12} />}
+                aria-label="Refresh tree"
+                onClick={() => loadDir(currentDir)}
+              />
+            </Tooltip>
             <input
               ref={uploadInputRef}
               type="file"
@@ -274,14 +269,40 @@ export const WorkbenchView: React.FC<Props> = ({
                 onChange={(e) => setNewName(e.target.value)}
                 style={{ flex: 1, height: 26, fontSize: 12 }}
               />
-              <button className="btn primary" style={{ height: 26 }} type="submit">
+              <Button variant="primary" size="sm" type="submit">
                 Add
-              </button>
+              </Button>
             </form>
           )}
         </div>
 
-        <div className="tree-scroll">{renderTree(".", 0)}</div>
+        <div className="tree-scroll">
+          {treeNodes.length === 0 ? (
+            <EmptyState bare title="Empty directory" text="No files visible in this root." />
+          ) : (
+            <TreeView
+              aria-label="Workspace files"
+              items={treeNodes}
+              expanded={expanded}
+              onExpandedChange={(next) => {
+                setExpanded(next);
+                next.forEach((id) => {
+                  if (!dirMap[id]) loadDir(id);
+                });
+              }}
+              selected={activeFile?.path ?? null}
+              onSelect={(id, node) => {
+                if (node.children !== undefined) {
+                  setCurrentDir(id);
+                  if (!dirMap[id]) loadDir(id);
+                } else {
+                  openFile(id);
+                }
+              }}
+              emptyText="Loading…"
+            />
+          )}
+        </div>
       </div>
 
       <FileViewer

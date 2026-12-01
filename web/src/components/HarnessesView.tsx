@@ -25,12 +25,18 @@ import type {
 import { AgentComposer } from "./AgentComposer";
 import { SessionThread } from "./SessionThread";
 import { HandoffModal } from "./HandoffModal";
+import { AgentMonitor, type AgentRunState, type AgentRunStep, type AgentStepKind } from "./ui/agent-monitor-clean";
+import { Badge } from "./ui/badge-clean";
+import { Button } from "./ui/button-clean";
+import { EmptyState } from "./ui/empty-state-clean";
 import { SegmentedControl } from "./ui/segmented-control-clean";
 import { Skeleton } from "./ui/shimmer-loader";
+import { Tooltip } from "./ui/tooltip-clean";
 
 interface Props {
   rpc: HostRPCClient | null;
   hostInfo: HostInfo | null;
+  queuedPrompt?: { id: number; text: string } | null;
 }
 
 const HARNESS_LABELS: Record<string, string> = {
@@ -63,7 +69,7 @@ interface HarnessGroup {
   workspaces: WorkspaceGroup[];
 }
 
-export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
+export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) => {
   const [probes, setProbes] = useState<HarnessProbe[]>([]);
   const [catalogs, setCatalogs] = useState<HarnessCatalog[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -82,7 +88,6 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
   const [selectedRunId, setSelectedRunId] = useState<string>("");
   const [transcript, setTranscript] = useState<TranscriptEvent[]>([]);
 
-  // Composer target state
   const [harness, setHarness] = useState("antigravity");
   const [scope, setScope] = useState(hostInfo?.scopes[0]?.name || "wsl");
   const [rootId, setRootId] = useState(hostInfo?.roots[0]?.id || "");
@@ -261,7 +266,8 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
   const isActiveRunning = activeRun ? activeRun.status === "running" || activeRun.status === "waiting_approval" : false;
   const activeRunList = Object.values(runs).sort((a, b) => b.started_at - a.started_at);
 
-  // Scope counts before filtering by scope
+  const monitorInfo = useMemo(() => (activeRun ? buildMonitorProps(activeRun) : null), [activeRun]);
+
   const qLower = query.trim().toLowerCase();
   const queryFiltered = useMemo(() => {
     if (!qLower) return sessions;
@@ -346,35 +352,35 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
   return (
     <div className="workbench-split">
       {/* Left: 3-Level Harness > Workspace > Conversation Tree */}
-      <div className="tree-pane" style={{ width: 344, minWidth: 280 }}>
+      <div className="tree-pane" style={{ width: 330, minWidth: 265 }}>
         <div className="tree-header">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span style={{ fontWeight: 650, fontSize: 13 }}>Sessions</span>
-              <span className="chip tabular" style={{ fontSize: 10.5, padding: "1px 6px" }}>
-                {sessions.length}
-              </span>
+              <span style={{ fontWeight: 650, fontSize: 13 }}>Conversations</span>
+              <Badge count={sessions.length} max={999} tone="neutral" />
             </div>
             <div style={{ display: "flex", gap: 4 }}>
-              <button
-                className="btn"
-                style={{ height: 26, fontSize: 11.5 }}
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Plus size={12} />}
                 onClick={() => {
                   setSelectedRunId("");
                   setSelectedSession(null);
                   setTranscript([]);
                 }}
               >
-                <Plus size={12} /> New
-              </button>
-              <button
-                className="btn ghost icon-only"
-                style={{ height: 26, width: 26 }}
-                title="Refresh sessions & harness probes"
-                onClick={() => loadAll(true)}
-              >
-                <RefreshCw size={12} className={sessionsLoading ? "spin" : ""} />
-              </button>
+                New
+              </Button>
+              <Tooltip content="Refresh sessions & probes">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<RefreshCw size={12} className={sessionsLoading ? "spin" : ""} />}
+                  aria-label="Refresh sessions"
+                  onClick={() => loadAll(true)}
+                />
+              </Tooltip>
             </div>
           </div>
 
@@ -386,7 +392,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
             <input
               className="input"
               aria-label="Filter sessions or workspaces"
-              placeholder="Filter title or workspace…"
+              placeholder="Filter title or project…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               style={{ width: "100%", height: 29, paddingLeft: 28, fontSize: 12 }}
@@ -411,41 +417,45 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
           {activeRunList.length > 0 && (
             <div style={{ marginBottom: 12 }}>
               <div style={{ fontSize: 11, fontWeight: 600, color: "var(--muted)", padding: "2px 8px 4px" }}>
-                Active &amp; Recent Runs
+                Live Runs
               </div>
-              {activeRunList.map((r) => (
-                <button
-                  key={r.run_id}
-                  className={`tree-row ${selectedRunId === r.run_id ? "active" : ""}`}
-                  onClick={() => {
-                    setSelectedRunId(r.run_id);
-                    setSelectedSession(null);
-                  }}
-                  style={{ flexDirection: "column", alignItems: "flex-start", gap: 3, padding: "7px 9px" }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, width: "100%" }}>
-                    <span className={`status-dot ${r.status === "running" || r.status === "waiting_approval" ? "online" : ""}`} />
-                    <span className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>
-                      {HARNESS_LABELS[r.harness] || r.harness}
-                    </span>
-                    <span className="chip mono" style={{ fontSize: 10, padding: "0 5px", marginLeft: "auto" }}>
-                      {r.status}
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: "var(--text-2)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      width: "100%",
+              {activeRunList.map((r) => {
+                const live = r.status === "running" || r.status === "waiting_approval";
+                return (
+                  <button
+                    key={r.run_id}
+                    className={`tree-row ${selectedRunId === r.run_id ? "active" : ""}`}
+                    onClick={() => {
+                      setSelectedRunId(r.run_id);
+                      setSelectedSession(null);
                     }}
+                    style={{ flexDirection: "column", alignItems: "flex-start", gap: 4, padding: "7px 9px" }}
                   >
-                    {r.events[0]?.content || r.run_id}
-                  </div>
-                </button>
-              ))}
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, width: "100%" }}>
+                      <span className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                        {HARNESS_LABELS[r.harness] || r.harness}
+                      </span>
+                      <span style={{ marginLeft: "auto" }}>
+                        <Badge tone={runStatusTone(r.status)} live={live} dot={!live}>
+                          {r.status}
+                        </Badge>
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: "var(--text-2)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        width: "100%",
+                      }}
+                    >
+                      {r.events[0]?.content || r.run_id}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -459,9 +469,11 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
               ))}
             </div>
           ) : treeGroups.length === 0 ? (
-            <div style={{ padding: 14, fontSize: 12, color: "var(--muted)", textAlign: "center" }}>
-              {query ? "No matching sessions or workspaces." : "No sessions discovered yet."}
-            </div>
+            <EmptyState
+              bare
+              title={query ? "No matches" : "No sessions yet"}
+              text={query ? "Try another keyword or clear filters." : "Start a new conversation below."}
+            />
           ) : (
             treeGroups.map((hg) => {
               const hOpen = qLower ? true : !collapsedHarnesses[hg.id];
@@ -478,7 +490,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
                     <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {hg.label}
                     </span>
-                    {hg.running && <span className="status-dot online" title="Running" />}
+                    {hg.running && <Badge tone="info" live>Live</Badge>}
                     <span className="tabular" style={{ fontSize: 11, color: "var(--muted)", fontWeight: 500 }}>
                       {hg.total}
                     </span>
@@ -531,15 +543,17 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
                                 {ws.sessions.length}
                               </span>
                             </button>
-                            <button
-                              type="button"
-                              className="btn ghost icon-only"
-                              style={{ width: 22, height: 22, flexShrink: 0 }}
-                              title={`New ${hg.label} session in ${ws.label}`}
-                              onClick={() => startNewInWorkspace(hg.id, ws.rawCwd, ws.sessions[0]?.scope || scope)}
-                            >
-                              <Plus size={11} />
-                            </button>
+                            <Tooltip content={`New ${hg.label} chat in ${ws.label}`}>
+                              <button
+                                type="button"
+                                className="btn ghost icon-only"
+                                style={{ width: 22, height: 22, flexShrink: 0 }}
+                                aria-label={`New ${hg.label} session in ${ws.label}`}
+                                onClick={() => startNewInWorkspace(hg.id, ws.rawCwd, ws.sessions[0]?.scope || scope)}
+                              >
+                                <Plus size={11} />
+                              </button>
+                            </Tooltip>
                           </div>
 
                           {wsOpen &&
@@ -568,9 +582,6 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
                                         WebkitBoxOrient: "vertical",
                                       }}
                                     >
-                                      {s.status === "running" && (
-                                        <span className="status-dot online" style={{ display: "inline-block", marginRight: 6 }} />
-                                      )}
                                       {s.title}
                                     </div>
                                   </div>
@@ -595,58 +606,83 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
         </div>
       </div>
 
-      {/* Right: Thread + AffectUI Composer + Handoff */}
+      {/* Right: Thread + Live AgentMonitor + Floating Composer + Handoff */}
       <div className="editor-pane">
         <div className="pane-toolbar">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <Bot size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            <span style={{ fontWeight: 600, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {activeRun
                 ? `${HARNESS_LABELS[activeRun.harness] || activeRun.harness} · ${activeRun.run_id}`
                 : selectedSession
-                  ? `${HARNESS_LABELS[selectedSession.harness] || selectedSession.harness} · ${selectedSession.title}`
-                  : "New Parallel Harness Session"}
+                  ? selectedSession.title
+                  : "New Conversation"}
             </span>
             {selectedWs && selectedWs.label !== "General" && (
-              <span className="chip mono" style={{ fontSize: 10.5 }} title={selectedSession?.cwd}>
+              <Badge tone="neutral" title={selectedSession?.cwd}>
                 {selectedWs.label}
-              </span>
+              </Badge>
             )}
-            {selectedSession && (
-              <span className="chip mono" style={{ fontSize: 10.5 }}>
-                {selectedSession.scope}
-              </span>
+            {selectedSession && <Badge tone="neutral">{selectedSession.scope}</Badge>}
+            {activeRun && (
+              <Badge tone={runStatusTone(activeRun.status)} live={isActiveRunning} dot={!isActiveRunning}>
+                {activeRun.status}
+              </Badge>
             )}
-            {activeRun && <span className="chip accent mono">{activeRun.status}</span>}
           </div>
 
           <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
             {activeRun && isActiveRunning && (
-              <button className="btn danger" onClick={() => cancelRun(activeRun.run_id)}>
-                <Square size={12} /> Stop
-              </button>
+              <Button variant="destructive" size="sm" icon={<Square size={12} />} onClick={() => cancelRun(activeRun.run_id)}>
+                Stop
+              </Button>
             )}
             {(selectedSession || activeRun) && (
-              <button className="btn" onClick={() => setHandoffOpen(true)}>
-                <ArrowRightLeft size={13} /> Handoff
-              </button>
+              <Button variant="secondary" size="sm" icon={<ArrowRightLeft size={13} />} onClick={() => setHandoffOpen(true)}>
+                Handoff
+              </Button>
             )}
           </div>
         </div>
 
         <div style={{ flex: 1, overflowY: "auto", padding: "22px 24px" }}>
           {err && (
-            <div className="chip err" style={{ marginBottom: 14 }}>
-              {err}
+            <div style={{ marginBottom: 14 }}>
+              <Badge tone="danger">{err}</Badge>
+            </div>
+          )}
+
+          {monitorInfo && (
+            <div style={{ maxWidth: 740, margin: "0 auto 18px" }}>
+              <AgentMonitor
+                state={monitorInfo.state}
+                agent={{ name: HARNESS_LABELS[activeRun!.harness] || activeRun!.harness, role: activeRun!.scope }}
+                since={activeRun!.started_at ? activeRun!.started_at * 1000 : undefined}
+                steps={monitorInfo.steps}
+                ask={monitorInfo.pending ? { title: `Approve ${monitorInfo.pending.tool_name || "tool"}`, command: monitorInfo.pending.tool_args } : undefined}
+                defaultFolded={monitorInfo.state === "finished"}
+                onCancel={isActiveRunning ? () => cancelRun(activeRun!.run_id) : undefined}
+                onAllow={
+                  monitorInfo.pending?.approval_id
+                    ? () => approveTool(monitorInfo.pending!.approval_id!, true)
+                    : undefined
+                }
+                onDecline={
+                  monitorInfo.pending?.approval_id
+                    ? () => approveTool(monitorInfo.pending!.approval_id!, false)
+                    : undefined
+                }
+              />
             </div>
           )}
 
           {displayedEvents.length === 0 && !transcriptLoading ? (
-            <div style={{ maxWidth: 800, margin: "10px auto", display: "flex", flexDirection: "column", gap: 16 }}>
+            <div style={{ maxWidth: 740, margin: "18px auto", display: "flex", flexDirection: "column", gap: 18 }}>
               <div>
-                <div style={{ fontWeight: 650, fontSize: 15 }}>Installed Harnesses Across Host Scopes</div>
-                <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 2 }}>
-                  Pick any conversation in the tree on the left, or choose a harness, workspace root, and model below to start a new parallel run.
+                <div style={{ fontWeight: 650, fontSize: 16, letterSpacing: "-0.015em" }}>
+                  AI Coding Harnesses
+                </div>
+                <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 4 }}>
+                  Pick any conversation on the left, or click a harness below to start a parallel session across WSL or Windows.
                 </div>
               </div>
 
@@ -661,27 +697,40 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
                 </div>
               ) : (
                 <div className="card-grid">
-                  {probes.map((h) => (
-                    <div
-                      key={h.id}
-                      className="card"
-                      style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10, justifyContent: "space-between" }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <span style={{ fontWeight: 600 }}>{h.name}</span>
-                        <span className={`chip ${h.installed ? "rw" : ""} mono`}>
-                          {h.running ? "Running" : h.installed ? `Tier ${h.tier}` : "Missing"}
-                        </span>
-                      </div>
-                      <div className="scope-chips">
-                        {h.scopes.map((sc, i) => (
-                          <span key={i} className="chip mono tabular" style={{ fontSize: 10.5 }}>
-                            [{sc.scope}] {sc.session_count}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
+                  {probes.map((h) => {
+                    const selected = harness === h.id;
+                    return (
+                      <button
+                        type="button"
+                        key={h.id}
+                        className="card"
+                        onClick={() => changeHarness(h.id)}
+                        style={{
+                          padding: 14,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 10,
+                          justifyContent: "space-between",
+                          textAlign: "left",
+                          borderColor: selected ? "var(--accent)" : undefined,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, width: "100%" }}>
+                          <span style={{ fontWeight: 600, fontSize: 13.5 }}>{h.name}</span>
+                          <Badge tone={h.running ? "info" : h.installed ? "success" : "neutral"} live={h.running}>
+                            {h.running ? "Running" : h.installed ? `Tier ${h.tier}` : "Missing"}
+                          </Badge>
+                        </div>
+                        <div className="scope-chips">
+                          {h.scopes.map((sc, i) => (
+                            <Badge key={i} tone="neutral">
+                              [{sc.scope}] {sc.session_count}
+                            </Badge>
+                          ))}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -690,12 +739,12 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
               events={displayedEvents}
               loading={transcriptLoading}
               isRunning={isActiveRunning}
+              showThinking={!monitorInfo}
               onApprove={approveTool}
             />
           )}
         </div>
 
-        {/* Tailored Per-Agent Composer */}
         <AgentComposer
           rpc={rpc}
           catalogs={catalogs}
@@ -708,6 +757,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
           selectedSession={selectedSession}
           isRunning={isActiveRunning}
           submitting={submitting}
+          prefillPrompt={queuedPrompt}
           onChangeHarness={changeHarness}
           onChangeScope={setScope}
           onChangeRoot={setRootId}
@@ -742,6 +792,67 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo }) => {
   );
 };
 
+function runStatusTone(status: string): "info" | "warning" | "success" | "danger" | "neutral" {
+  switch (status) {
+    case "running":
+      return "info";
+    case "waiting_approval":
+      return "warning";
+    case "completed":
+      return "success";
+    case "error":
+      return "danger";
+    default:
+      return "neutral";
+  }
+}
+
+function buildMonitorProps(run: ActiveRun): {
+  state: AgentRunState;
+  steps: AgentRunStep[];
+  pending?: TranscriptEvent;
+} {
+  let state: AgentRunState = "running";
+  if (run.status === "waiting_approval") state = "waiting";
+  else if (run.status === "completed") state = "finished";
+  else if (run.status === "error") state = "failed";
+  else if (run.status === "cancelled") state = "cancelled";
+
+  const steps: AgentRunStep[] = [];
+  let pending: TranscriptEvent | undefined;
+  const resolvedIds = new Set(
+    run.events.filter((e) => e.kind === "approval_resolved" && e.approval_id).map((e) => e.approval_id!)
+  );
+
+  for (const ev of run.events) {
+    if (ev.kind === "tool_call") {
+      const n = ev.tool_name || "tool";
+      if (n.toLowerCase() === "tool_result" || n.toLowerCase() === "tool_output") continue;
+      let kind: AgentStepKind = "run";
+      if (/read|view|open|list/i.test(n)) kind = "read";
+      else if (/find|grep|search/i.test(n)) kind = "search";
+      else if (/edit|write|patch/i.test(n)) kind = "edit";
+      else if (/web|fetch|browser|tavily/i.test(n)) kind = "web";
+
+      const st = ev.tool_status === "error" ? "failed" : ev.tool_status === "success" ? "done" : "running";
+      steps.push({
+        id: ev.tool_id || `step_${ev.index}`,
+        label: n,
+        kind,
+        tool: n,
+        detail: ev.tool_args,
+        output: ev.tool_output,
+        state: st,
+        since: ev.timestamp ? ev.timestamp * 1000 : undefined,
+      });
+    } else if (ev.kind === "approval_request" && ev.approval_id && !resolvedIds.has(ev.approval_id)) {
+      pending = ev;
+    }
+  }
+
+  return { state, steps, pending };
+}
+
 function normalizeWorkspace(cwd?: string): { key: string; label: string; hint: string } {
   const raw = (cwd || "").trim();
   if (!raw) {
@@ -758,7 +869,6 @@ function normalizeWorkspace(cwd?: string): { key: string; label: string; hint: s
     p = p.slice(1);
   }
 
-  // Unify /mnt/<drive>/rest and <Drive>:/rest to the same canonical key
   let canonical = p.toLowerCase();
   let m = p.match(/^\/mnt\/([a-zA-Z])\/(.*)$/);
   if (m) {

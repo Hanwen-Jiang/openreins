@@ -354,5 +354,94 @@ func TestCloudLiveE2E(t *testing.T) {
 	if ht.Error != nil {
 		t.Fatalf("harness.transcript (%s/%s) failed: %v", first.Harness, first.ID, ht.Error)
 	}
-	t.Logf("Cloud E2E verified end-to-end against %s (discovered %d sessions; sample %s/%s)!", baseURL, len(sessOut.Sessions), first.Harness, first.ID)
+
+	// 12. Phase 3: Entry Points schemas, disabled-by-default create, Feishu challenge, Card 2.0 simulate & cleanup
+	scReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/entries/schemas", nil)
+	scReq.Header.Set("Authorization", "Bearer "+loginOut.Token)
+	scResp, err := http.DefaultClient.Do(scReq)
+	if err != nil || scResp.StatusCode != 200 {
+		t.Fatalf("GET /api/entries/schemas failed: err=%v resp=%v", err, scResp)
+	}
+	var schemasOut struct {
+		Schemas []struct {
+			Name string `json:"name"`
+		} `json:"schemas"`
+	}
+	_ = json.NewDecoder(scResp.Body).Decode(&schemasOut)
+	_ = scResp.Body.Close()
+	if len(schemasOut.Schemas) < 4 {
+		t.Fatalf("expected >=4 entry schemas, got %+v", schemasOut.Schemas)
+	}
+
+	createBody, _ := json.Marshal(map[string]any{
+		"kind":    "feishu",
+		"name":    "E2E-Test-Feishu",
+		"host_id": hostID,
+		"root_id": rwRoot,
+		"scope":   "wsl",
+		"harness": "antigravity",
+		"config":  map[string]any{"channel_mode": "webhook"},
+	})
+	ceReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/entries", bytes.NewReader(createBody))
+	ceReq.Header.Set("Authorization", "Bearer "+loginOut.Token)
+	ceReq.Header.Set("Content-Type", "application/json")
+	ceResp, err := http.DefaultClient.Do(ceReq)
+	if err != nil || ceResp.StatusCode != 200 {
+		t.Fatalf("POST /api/entries failed: err=%v resp=%v", err, ceResp)
+	}
+	var ceOut struct {
+		Entry struct {
+			ID      string `json:"id"`
+			Enabled bool   `json:"enabled"`
+		} `json:"entry"`
+		Secret string `json:"secret"`
+	}
+	_ = json.NewDecoder(ceResp.Body).Decode(&ceOut)
+	_ = ceResp.Body.Close()
+	if ceOut.Entry.ID == "" || ceOut.Entry.Enabled || ceOut.Secret == "" {
+		t.Fatalf("unexpected created entry: %+v", ceOut)
+	}
+
+	// Verify Feishu url_verification challenge
+	chBody, _ := json.Marshal(map[string]string{"type": "url_verification", "challenge": "openreins_challenge_ok"})
+	chResp, err := http.Post(baseURL+"/api/hooks/feishu/"+ceOut.Entry.ID, "application/json", bytes.NewReader(chBody))
+	if err != nil || chResp.StatusCode != 200 {
+		t.Fatalf("feishu challenge failed: err=%v resp=%v", err, chResp)
+	}
+	var chOut struct {
+		Challenge string `json:"challenge"`
+	}
+	_ = json.NewDecoder(chResp.Body).Decode(&chOut)
+	_ = chResp.Body.Close()
+	if chOut.Challenge != "openreins_challenge_ok" {
+		t.Fatalf("unexpected challenge echo: %+v", chOut)
+	}
+
+	// Simulate Card 2.0
+	simBody, _ := json.Marshal(map[string]string{"text": "/reins #1 check"})
+	simReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/entries/"+ceOut.Entry.ID+"/simulate", bytes.NewReader(simBody))
+	simReq.Header.Set("Authorization", "Bearer "+loginOut.Token)
+	simReq.Header.Set("Content-Type", "application/json")
+	simResp, err := http.DefaultClient.Do(simReq)
+	if err != nil || simResp.StatusCode != 200 {
+		t.Fatalf("simulate failed: %v", err)
+	}
+	var simOut struct {
+		Card map[string]any `json:"card"`
+	}
+	_ = json.NewDecoder(simResp.Body).Decode(&simOut)
+	_ = simResp.Body.Close()
+	if simOut.Card["schema"] != "2.0" {
+		t.Fatalf("expected Card 2.0 schema, got %+v", simOut.Card)
+	}
+
+	// Delete test entry cleanly
+	delReq, _ := http.NewRequest(http.MethodDelete, baseURL+"/api/entries/"+ceOut.Entry.ID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+loginOut.Token)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err == nil {
+		_ = delResp.Body.Close()
+	}
+
+	t.Logf("Cloud E2E verified Phase 1+2+3 end-to-end against %s (discovered %d sessions; sample %s/%s)!", baseURL, len(sessOut.Sessions), first.Harness, first.ID)
 }

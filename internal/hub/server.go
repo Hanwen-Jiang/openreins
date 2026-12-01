@@ -34,6 +34,11 @@ func NewServer(store *Store, auth *Auth, mode, version string) *Server {
 		mux:     http.NewServeMux(),
 	}
 	s.registerRoutes()
+	stateDir := ""
+	if store != nil && store.path != "" {
+		stateDir = path.Dir(store.path)
+	}
+	MountEntries(s, stateDir)
 	return s
 }
 

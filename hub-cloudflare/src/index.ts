@@ -9,6 +9,7 @@ import {
   verifyJWT,
   type UserClaims,
 } from "./auth";
+import { handleEntriesAPI } from "./entries";
 import { HostRelayDO } from "./relay-do";
 
 export { HostRelayDO };
@@ -361,6 +362,11 @@ export default {
       const fwdUrl = new URL(request.url);
       fwdUrl.searchParams.set("role", "client");
       return stub.fetch(new Request(fwdUrl.toString(), request));
+    }
+
+    if (path.startsWith("/api/entries") || path.startsWith("/api/hooks/")) {
+      const handled = await handleEntriesAPI(request, url, env, authenticateUser);
+      if (handled) return handled;
     }
 
     if (path.startsWith("/api/")) {

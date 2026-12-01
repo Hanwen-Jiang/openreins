@@ -329,7 +329,9 @@ export const App: React.FC = () => {
             />
           )}
           {activeTab === "harnesses" && <HarnessesView rpc={rpcInst} hostInfo={hostInfo} />}
-          {activeTab === "entries" && <EntryPointsView />}
+          {activeTab === "entries" && (
+            <EntryPointsView hosts={hosts} activeHostId={activeHostId} hostInfo={hostInfo} />
+          )}
           {activeTab === "roots" && (
             <RootsManager
               rpc={rpcInst}

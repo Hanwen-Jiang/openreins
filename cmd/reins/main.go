@@ -23,6 +23,7 @@ import (
 
 	"github.com/Hanwen-Jiang/openreins/internal/agent"
 	"github.com/Hanwen-Jiang/openreins/internal/config"
+	"github.com/Hanwen-Jiang/openreins/internal/entry"
 	"github.com/Hanwen-Jiang/openreins/internal/harness"
 	"github.com/Hanwen-Jiang/openreins/internal/hub"
 	"github.com/Hanwen-Jiang/openreins/internal/protocol"
@@ -109,6 +110,11 @@ func runUp(args []string) error {
 	harnessMgr := harness.NewManager(daemon)
 	defer harnessMgr.Close()
 	daemon.RegisterExtra(harnessMgr.HandleRPC)
+
+	feishuSessPath := filepath.Join(filepath.Dir(store.Path()), "feishu_sessions.json")
+	entryCtrl := entry.NewHostEntryController(harnessMgr, feishuSessPath)
+	defer entryCtrl.Close()
+	daemon.RegisterExtra(entryCtrl.HandleRPC)
 
 	// Apply CLI --root / --name / --allow-pty flags into store if provided
 	if len(rootFlags) > 0 || *hostName != "" {

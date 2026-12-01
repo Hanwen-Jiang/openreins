@@ -303,3 +303,43 @@ func TestBuildCatalogsAndAttachmentStaging(t *testing.T) {
 		t.Fatalf("unexpected staged attachment output: %+v", staged)
 	}
 }
+
+func TestResolveAGConversationIDAndCleanEnv(t *testing.T) {
+	tmpHome := t.TempDir()
+	brainDir := filepath.Join(tmpHome, ".gemini", "antigravity", "brain")
+	// Create orphan 8-char directory (no transcript.jsonl) + real UUID directory
+	if err := os.MkdirAll(filepath.Join(brainDir, "fe819581", ".system_generated", "messages"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fullUUID := "fe819581-71c0-4cec-82dd-ad896b635225"
+	logDir := filepath.Join(brainDir, fullUUID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := resolveAGConversationID(tmpHome, "fe819581")
+	if got != fullUUID {
+		t.Fatalf("resolveAGConversationID failed: got=%q want=%q", got, fullUUID)
+	}
+	if got2 := resolveAGConversationID(tmpHome, fullUUID); got2 != fullUUID {
+		t.Fatalf("resolveAGConversationID full failed: got=%q want=%q", got2, fullUUID)
+	}
+
+	env := cleanAGClientEnv([]string{
+		"PATH=/usr/bin",
+		"ANTIGRAVITY_CONVERSATION_ID=fe819581-old",
+		"ANTIGRAVITY_SOURCE_METADATA={\"bad\":true}",
+		"ANTIGRAVITY_LS_ADDRESS=127.0.0.1:999",
+		"HOME=/home/user",
+	}, agDaemon{addr: "http://127.0.0.1:12345", csrf: "csrf-xyz"})
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "ANTIGRAVITY_CONVERSATION_ID=") || strings.Contains(joined, "ANTIGRAVITY_SOURCE_METADATA=") {
+		t.Fatalf("caller antigravity metadata leaked into env: %s", joined)
+	}
+	if !strings.Contains(joined, "ANTIGRAVITY_LS_ADDRESS=127.0.0.1:12345") || !strings.Contains(joined, "ANTIGRAVITY_CSRF_TOKEN=csrf-xyz") {
+		t.Fatalf("missing refreshed LS env vars: %s", joined)
+	}
+}

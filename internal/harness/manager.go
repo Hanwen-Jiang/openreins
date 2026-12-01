@@ -200,6 +200,29 @@ func (m *Manager) GetTranscript(ctx context.Context, harnessID, scopeName, sessi
 	return a.GetTranscript(ctx, m.host.Scopes(), scopeName, sessionID)
 }
 
+func (m *Manager) resolveSessionPrefix(ctx context.Context, harnessID, rawID string) string {
+	rawID = strings.TrimSpace(rawID)
+	if rawID == "" || len(rawID) >= 32 {
+		return rawID
+	}
+	sessions, err := m.ListSessions(ctx, harnessID, 80)
+	if err != nil {
+		return rawID
+	}
+	low := strings.ToLower(rawID)
+	for _, s := range sessions {
+		if s.ID == rawID {
+			return s.ID
+		}
+	}
+	for _, s := range sessions {
+		if strings.HasPrefix(strings.ToLower(s.ID), low) {
+			return s.ID
+		}
+	}
+	return rawID
+}
+
 // StartRun launches a new or resumed harness run in parallel with any existing runs.
 func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, error) {
 	a, ok := m.adapters[req.Harness]
@@ -209,6 +232,7 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 	if strings.TrimSpace(req.Prompt) == "" && len(req.Attachments) == 0 {
 		return nil, fmt.Errorf("prompt or attachment is required")
 	}
+	req.SessionID = m.resolveSessionPrefix(ctx, req.Harness, req.SessionID)
 	if req.RunID == "" {
 		req.RunID = "run_" + randHex(6)
 	}
@@ -357,6 +381,7 @@ func (m *Manager) ActiveRuns() []*ActiveRun {
 
 // Handoff builds a structured context + git diff packet from source session and starts a run on target harness.
 func (m *Manager) Handoff(ctx context.Context, req HandoffRequest) (*ActiveRun, error) {
+	req.SourceSessionID = m.resolveSessionPrefix(ctx, req.SourceHarness, req.SourceSessionID)
 	var transcript []TranscriptEvent
 	if req.SourceHarness != "" && req.SourceSessionID != "" {
 		transcript, _ = m.GetTranscript(ctx, req.SourceHarness, req.SourceScope, req.SourceSessionID)
@@ -463,7 +488,11 @@ func stageRunAttachments(runID, scopeName string, scopes *scope.Manager, atts []
 		if scopes != nil {
 			disp = scopes.TranslateForScope(dst, scopeName)
 		}
-		lines = append(lines, fmt.Sprintf("- Staged file (%s): %s", safeName, disp))
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(att.MimeType)), "image/") {
+			lines = append(lines, fmt.Sprintf("- Attached image (%s, %s): %s (use read_file on this path to view the image)", safeName, att.MimeType, disp))
+		} else {
+			lines = append(lines, fmt.Sprintf("- Staged file (%s): %s", safeName, disp))
+		}
 	}
 	return lines
 }

@@ -158,3 +158,75 @@ func TestProtobufFrameRoundtrip(t *testing.T) {
 		t.Fatalf("roundtrip mismatch: got=%+v want=%+v", got, orig)
 	}
 }
+
+func TestExtractIncomingContentAndProjectRouting(t *testing.T) {
+	// Plain text
+	txt, res, ment := ExtractIncomingContent("text", `{"text":"@_user_1 看看日志"}`)
+	if !ment || len(res) != 0 || !strings.Contains(txt, "看看日志") {
+		t.Fatalf("unexpected text extraction: txt=%q res=%+v ment=%v", txt, res, ment)
+	}
+
+	// Standalone image
+	txt, res, _ = ExtractIncomingContent("image", `{"image_key":"img_v3_abc"}`)
+	if txt != "" || len(res) != 1 || res[0].Type != "image" || res[0].Key != "img_v3_abc" {
+		t.Fatalf("unexpected image extraction: txt=%q res=%+v", txt, res)
+	}
+
+	// File
+	_, res, _ = ExtractIncomingContent("file", `{"file_key":"file_v3_xyz","file_name":"report.pdf"}`)
+	if len(res) != 1 || res[0].Type != "file" || res[0].Key != "file_v3_xyz" || res[0].Name != "report.pdf" {
+		t.Fatalf("unexpected file extraction: %+v", res)
+	}
+
+	// Rich text post (direct format with @codex + text + img)
+	postDirect := `{"title":"Bug Screenshot","content":[[{"tag":"at","user_id":"ou_1","user_name":"codex"},{"tag":"text","text":"inspect this"}],[{"tag":"img","image_key":"img_v3_1"}]]}`
+	txt, res, ment = ExtractIncomingContent("post", postDirect)
+	if !ment || !strings.Contains(txt, "Bug Screenshot") || !strings.Contains(txt, "@codex inspect this") || len(res) != 1 || res[0].Key != "img_v3_1" {
+		t.Fatalf("unexpected direct post extraction: txt=%q res=%+v ment=%v", txt, res, ment)
+	}
+
+	// Rich text post (locale-wrapped zh_cn)
+	postLocale := `{"zh_cn":{"title":"","content":[[{"tag":"text","text":"图片报错了吗"}],[{"tag":"img","image_key":"img_v3_zh"}]]}}`
+	txt, res, _ = ExtractIncomingContent("post", postLocale)
+	if strings.TrimSpace(txt) != "图片报错了吗" || len(res) != 1 || res[0].Key != "img_v3_zh" {
+		t.Fatalf("unexpected locale post extraction: txt=%q res=%+v", txt, res)
+	}
+
+	// Project routing commands & SessionStore persistence
+	if p := ParseMessage("项目", nil, "antigravity", true); p == nil || p.Action != "projects" {
+		t.Fatalf("expected projects action, got %+v", p)
+	}
+	if p := ParseMessage("/reins projects", nil, "antigravity", true); p == nil || p.Action != "projects" {
+		t.Fatalf("expected projects action, got %+v", p)
+	}
+	if p := ParseMessage("建群 openreins", nil, "antigravity", true); p == nil || p.Action != "project_group" || p.TargetRoot != "openreins" {
+		t.Fatalf("expected project_group action, got %+v", p)
+	}
+	if p := ParseMessage("/new fresh task", nil, "antigravity", true); p == nil || p.Action != "run" || p.Mode != "new" || !p.ExplicitNew {
+		t.Fatalf("expected ExplicitNew=true for /new, got %+v", p)
+	}
+
+	storePath := filepath.Join(t.TempDir(), "feishu.json")
+	store := NewSessionStore(storePath)
+	store.RememberUserOpenID("ou_test_user")
+	store.BindProjectChat("root_1:agent/openreins", "oc_group_1", ChatPrefs{
+		RootID:      "root_1",
+		SubPath:     "agent/openreins",
+		ProjectName: "openreins",
+	})
+
+	reloaded := NewSessionStore(storePath)
+	if reloaded.GetLastUserOpenID() != "ou_test_user" {
+		t.Fatalf("expected open_id persisted, got %q", reloaded.GetLastUserOpenID())
+	}
+	if cid, ok := reloaded.LookupProjectChat("root_1:agent/openreins"); !ok || cid != "oc_group_1" {
+		t.Fatalf("LookupProjectChat failed: ok=%v cid=%q", ok, cid)
+	}
+	if !reloaded.IsBoundProjectChat("oc_group_1") {
+		t.Fatalf("expected IsBoundProjectChat=true")
+	}
+	p := reloaded.GetPrefs("oc_group_1")
+	if p.SubPath != "agent/openreins" || p.ProjectName != "openreins" {
+		t.Fatalf("unexpected bound prefs: %+v", p)
+	}
+}

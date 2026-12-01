@@ -2,11 +2,14 @@ package entry
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -185,14 +188,15 @@ func (c *HostEntryController) syncFeishuWS(connID string, enabled bool, appID, a
 }
 
 type feishuIncomingMessage struct {
-	MessageID string `json:"message_id"`
-	ParentID  string `json:"parent_id"`
-	RootID    string `json:"root_id"`
-	ThreadID  string `json:"thread_id"`
-	ChatID    string `json:"chat_id"`
-	ChatType  string `json:"chat_type"`
-	Content   string `json:"content"`
-	Mentions  []any  `json:"mentions"`
+	MessageID   string `json:"message_id"`
+	ParentID    string `json:"parent_id"`
+	RootID      string `json:"root_id"`
+	ThreadID    string `json:"thread_id"`
+	ChatID      string `json:"chat_id"`
+	ChatType    string `json:"chat_type"`
+	MessageType string `json:"message_type"`
+	Content     string `json:"content"`
+	Mentions    []any  `json:"mentions"`
 }
 
 func (c *HostEntryController) handleFeishuWSPayload(
@@ -206,10 +210,14 @@ func (c *HostEntryController) handleFeishuWSPayload(
 ) ([]byte, error) {
 	var ev struct {
 		EventType string `json:"event_type"`
+		OpenID    string `json:"open_id"`
 		Header    struct {
 			EventID   string `json:"event_id"`
 			EventType string `json:"event_type"`
 		} `json:"header"`
+		Operator struct {
+			OpenID string `json:"open_id"`
+		} `json:"operator"`
 		Action struct {
 			Value map[string]any `json:"value"`
 		} `json:"action"`
@@ -218,6 +226,14 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			OpenMessageID string `json:"open_message_id"`
 		} `json:"context"`
 		Event struct {
+			Sender struct {
+				SenderID struct {
+					OpenID string `json:"open_id"`
+				} `json:"sender_id"`
+			} `json:"sender"`
+			Operator struct {
+				OpenID string `json:"open_id"`
+			} `json:"operator"`
 			Message feishuIncomingMessage `json:"message"`
 			Action  struct {
 				Value map[string]any `json:"value"`
@@ -230,6 +246,10 @@ func (c *HostEntryController) handleFeishuWSPayload(
 	}
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return nil, err
+	}
+	senderOpenID := firstString(ev.Event.Sender.SenderID.OpenID, ev.Event.Operator.OpenID, ev.Operator.OpenID, ev.OpenID)
+	if senderOpenID != "" {
+		c.sessions.RememberUserOpenID(senderOpenID)
 	}
 
 	eventType := firstString(ev.Header.EventType, ev.EventType)
@@ -281,6 +301,81 @@ func (c *HostEntryController) handleFeishuWSPayload(
 				"toast": map[string]any{"type": "success", "content": "Mode set to " + chosenMode},
 				"card":  map[string]any{"type": "raw", "data": card},
 			})
+
+		case "reins_open_projects":
+			card, keys := c.buildProjectsCard(ctx, chatID)
+			if chatID != "" {
+				c.sessions.SetProjectCache(chatID, keys)
+			}
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": "Loaded workspace projects"},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
+
+		case "reins_open_models":
+			targetH, _ := val["harness"].(string)
+			if targetH == "" {
+				targetH = defaultHarness
+			}
+			prefs := c.sessions.GetPrefs(chatID)
+			if prefs.Harness != "" {
+				targetH = prefs.Harness
+			}
+			card, ids := c.buildModelsCard(chatID, targetH, firstString(prefs.Model, defaultModel), prefs.Effort)
+			if chatID != "" {
+				c.sessions.SetModelCache(chatID, ids)
+			}
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": "Loaded models for " + targetH},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
+
+		case "reins_open_project_group":
+			projKey, _ := val["project_key"].(string)
+			userOpenID := firstString(senderOpenID, c.sessions.GetLastUserOpenID())
+			go c.openOrCreateProjectGroupAsync(client, chatID, projKey, userOpenID, defaultHarness, defaultModel)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": "正在创建/打开项目专属群组…"},
+			})
+
+		case "reins_sync_project_groups":
+			userOpenID := firstString(senderOpenID, c.sessions.GetLastUserOpenID())
+			go c.syncActiveProjectGroupsAsync(client, chatID, userOpenID, defaultHarness, defaultModel)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": "正在为活跃项目批量创建专属群组…"},
+			})
+
+		case "reins_bind_session":
+			sid, _ := val["session_id"].(string)
+			hName, _ := val["harness"].(string)
+			scName, _ := val["scope"].(string)
+			title, _ := val["title"].(string)
+			if chatID != "" && sid != "" {
+				c.sessions.Bind(feishu.SessionBinding{
+					Harness:   hName,
+					Scope:     scName,
+					SessionID: sid,
+					Title:     title,
+				}, nil, "", "", chatID)
+				c.sessions.UpdatePrefs(chatID, func(p *feishu.ChatPrefs) {
+					p.PinnedSessionID = sid
+					if hName != "" {
+						p.Harness = hName
+					}
+				})
+			}
+			card := feishu.BuildCardV2(
+				"Session Pinned",
+				fmt.Sprintf("%s · #%s", hName, truncateID(sid)),
+				fmt.Sprintf("已将当前会话绑定到 **`#%s`** (%s)。\n现在直接发送文字或图片即可继续该对话；发送 `/new <任务>` 或 `clear` 可开启新对话。", truncateID(sid), title),
+				"OpenReins Remote Console",
+				"green",
+				nil,
+			)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "success", "content": "已切换到会话 #" + truncateID(sid)},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
 		}
 
 		if aid, _ := val["approval_id"].(string); aid != "" {
@@ -313,7 +408,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 	}
 
 	msg := ev.Event.Message
-	if len(chatAllow) > 0 && !chatAllow[msg.ChatID] {
+	if len(chatAllow) > 0 && !chatAllow[msg.ChatID] && !c.sessions.IsBoundProjectChat(msg.ChatID) {
 		return nil, nil
 	}
 	dedupKey := firstString(msg.MessageID, ev.Header.EventID)
@@ -323,9 +418,9 @@ func (c *HostEntryController) handleFeishuWSPayload(
 
 	// Acknowledge immediately (<3s limit) and run dispatch/API replies asynchronously
 	go func() {
-		mctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		mctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		c.processFeishuMessage(mctx, client, defaultRootID, defaultScope, defaultHarness, defaultModel, livingDoc, msg)
+		c.processFeishuMessage(mctx, client, defaultRootID, defaultScope, defaultHarness, defaultModel, livingDoc, msg, senderOpenID)
 	}()
 	return nil, nil
 }
@@ -335,18 +430,16 @@ func (c *HostEntryController) processFeishuMessage(
 	client *feishu.Client,
 	defaultRootID, defaultScope, defaultHarness, defaultModel, livingDoc string,
 	msg feishuIncomingMessage,
+	senderOpenID string,
 ) {
-	var contentObj struct {
-		Text string `json:"text"`
-	}
-	_ = json.Unmarshal([]byte(msg.Content), &contentObj)
-	addressed := msg.ChatType == "p2p" || len(msg.Mentions) > 0 || strings.Contains(contentObj.Text, "@_user_")
+	extractedText, resources, postMentioned := feishu.ExtractIncomingContent(msg.MessageType, msg.Content)
+	prefs := c.sessions.GetPrefs(msg.ChatID)
+	addressed := msg.ChatType == "p2p" || prefs.DedicatedGroup || len(msg.Mentions) > 0 || postMentioned || strings.Contains(extractedText, "@_user_")
 
 	var quotedPtr *feishu.SessionBinding
 	if q, ok := c.sessions.Lookup(msg.ParentID, msg.RootID, msg.ThreadID); ok {
 		quotedPtr = &q
 	}
-	prefs := c.sessions.GetPrefs(msg.ChatID)
 	effHarness := defaultHarness
 	if prefs.Harness != "" {
 		effHarness = prefs.Harness
@@ -355,6 +448,7 @@ func (c *HostEntryController) processFeishuMessage(
 	if prefs.RootID != "" {
 		effRoot = prefs.RootID
 	}
+	effSubPath := prefs.SubPath
 
 	effModel := defaultModel
 	if prefs.Model != "" {
@@ -363,7 +457,19 @@ func (c *HostEntryController) processFeishuMessage(
 	effEffort := prefs.Effort
 	effPerm := prefs.PermissionMode
 
-	plan := feishu.ParseMessage(contentObj.Text, quotedPtr, effHarness, addressed)
+	plan := feishu.ParseMessage(extractedText, quotedPtr, effHarness, addressed)
+	if plan == nil && addressed && len(resources) > 0 {
+		const defImgPrompt = "Please inspect the attached image/file."
+		if quotedPtr != nil {
+			plan = &feishu.DispatchPlan{Action: "run", Mode: "continue_quoted", Harness: quotedPtr.Harness, TargetSession: quotedPtr.SessionID, Instruction: defImgPrompt}
+		} else if prefs.PinnedSessionID != "" {
+			plan = &feishu.DispatchPlan{Action: "run", Mode: "continue_id", Harness: effHarness, TargetSession: prefs.PinnedSessionID, Instruction: defImgPrompt}
+		} else if last, ok := c.sessions.LastSession(msg.ChatID); ok && time.Now().Unix()-last.UpdatedAt < 1800 {
+			plan = &feishu.DispatchPlan{Action: "run", Mode: "continue_last", Harness: last.Harness, Instruction: defImgPrompt}
+		} else {
+			plan = &feishu.DispatchPlan{Action: "run", Mode: "new", Harness: effHarness, Instruction: defImgPrompt}
+		}
+	}
 	if plan == nil {
 		return
 	}
@@ -378,7 +484,7 @@ func (c *HostEntryController) processFeishuMessage(
 
 	switch plan.Action {
 	case "help":
-		replyAndLog(c.buildHelpCard(effHarness, effRoot, effModel, effEffort, effPerm))
+		replyAndLog(c.buildHelpCard(msg.ChatID, effHarness, effRoot, prefs.ProjectName, effSubPath, effModel, effEffort, effPerm))
 		return
 
 	case "hosts":
@@ -389,6 +495,71 @@ func (c *HostEntryController) processFeishuMessage(
 	case "roots":
 		card := feishu.BuildCardV2("Workspace Roots", "Switch with `/reins cd <root_id>`", c.buildRootsMarkdown(effRoot), "OpenReins Remote Console", "blue", nil)
 		replyAndLog(card)
+		return
+
+	case "projects":
+		card, keys := c.buildProjectsCard(ctx, msg.ChatID)
+		c.sessions.SetProjectCache(msg.ChatID, keys)
+		replyAndLog(card)
+		return
+
+	case "project_group":
+		proj, err := c.resolveProjectTarget(ctx, msg.ChatID, plan.TargetRoot, plan.TargetIndex)
+		if err != nil {
+			replyAndLog(feishu.BuildCardV2("Project Not Found", "Projects", err.Error(), "Send `项目` to view available projects", "orange", nil))
+			return
+		}
+		userOpenID := firstString(senderOpenID, c.sessions.GetLastUserOpenID())
+		groupChatID, created, err := c.ensureProjectGroup(ctx, client, proj, userOpenID, effHarness, effModel)
+		if err != nil {
+			replyAndLog(feishu.BuildCardV2("Failed to Create Project Group", proj.Name, err.Error(), "Check Feishu App permissions", "red", nil))
+			return
+		}
+		statusTitle := "Opened Existing Project Group"
+		statusVerb := "已定位到项目专属群组"
+		if created {
+			statusTitle = "Created Project Group"
+			statusVerb = "已创建项目专属群组并拉你入群"
+		}
+		replyAndLog(feishu.BuildCardV2(
+			statusTitle,
+			proj.DisplayPath,
+			fmt.Sprintf("%s: **`Reins · %s`** (`%s`)\n请在飞书群聊列表中进入该群，群内已发送项目控制台卡片。", statusVerb, proj.Name, groupChatID),
+			"OpenReins Project Router",
+			"green",
+			nil,
+		))
+		return
+
+	case "sync_projects":
+		userOpenID := firstString(senderOpenID, c.sessions.GetLastUserOpenID())
+		summaryCard := c.runSyncActiveProjectGroups(ctx, client, userOpenID, effHarness, effModel)
+		replyAndLog(summaryCard)
+		return
+
+	case "bind_project":
+		proj, err := c.resolveProjectTarget(ctx, msg.ChatID, plan.TargetRoot, plan.TargetIndex)
+		if err != nil {
+			replyAndLog(feishu.BuildCardV2("Bind Project Failed", msg.ChatID, err.Error(), "Send `项目` to see project keys", "orange", nil))
+			return
+		}
+		c.sessions.BindProjectChat(proj.Key, msg.ChatID, feishu.ChatPrefs{
+			RootID:         proj.RootID,
+			SubPath:        proj.SubPath,
+			ProjectName:    proj.Name,
+			ProjectKey:     proj.Key,
+			DedicatedGroup: true,
+			Harness:        effHarness,
+			Model:          effModel,
+		})
+		replyAndLog(feishu.BuildCardV2(
+			"Group Bound to Project",
+			proj.DisplayPath,
+			fmt.Sprintf("已将当前会话绑定到项目 **`%s`** (`%s`)。\n群内可直接发消息或截图，无需再 `@机器人`。", proj.Name, proj.AbsPath),
+			"OpenReins Project Router",
+			"green",
+			nil,
+		))
 		return
 
 	case "use":
@@ -408,7 +579,12 @@ func (c *HostEntryController) processFeishuMessage(
 		return
 
 	case "cd":
-		c.sessions.UpdatePrefs(msg.ChatID, func(p *feishu.ChatPrefs) { p.RootID = plan.TargetRoot })
+		c.sessions.UpdatePrefs(msg.ChatID, func(p *feishu.ChatPrefs) {
+			p.RootID = plan.TargetRoot
+			p.SubPath = ""
+			p.ProjectName = ""
+			p.ProjectKey = ""
+		})
 		replyAndLog(feishu.BuildCardV2("Workspace Root Switched", msg.ChatID, fmt.Sprintf("Default root set to `%s`.", plan.TargetRoot), "OpenReins", "green", nil))
 		return
 
@@ -476,18 +652,52 @@ func (c *HostEntryController) processFeishuMessage(
 		return
 
 	case "sessions":
-		items, _ := c.harnessMgr.ListSessions(ctx, plan.Harness, 8)
+		items, _ := c.harnessMgr.ListSessions(ctx, plan.Harness, 40)
+		projAbs := c.absPathForProject(effRoot, effSubPath)
+		if effSubPath != "" && projAbs != "" {
+			var filtered []harness.SessionSummary
+			for _, s := range items {
+				if sessionMatchesProject(s.CWD, projAbs) {
+					filtered = append(filtered, s)
+				}
+			}
+			if len(filtered) > 0 {
+				items = filtered
+			}
+		}
+		if len(items) > 8 {
+			items = items[:8]
+		}
 		var lines []string
 		var cache []feishu.SessionBinding
+		var buttons []feishu.ChoiceButton
 		for i, s := range items {
 			lines = append(lines, fmt.Sprintf("%d. `%s` `[%s]` **#%s** · %s", i+1, s.Harness, s.Scope, truncateID(s.ID), s.Title))
-			cache = append(cache, feishu.SessionBinding{Harness: s.Harness, Scope: s.Scope, SessionID: s.ID, Title: s.Title})
+			cache = append(cache, feishu.SessionBinding{Harness: s.Harness, Scope: s.Scope, SessionID: s.ID, RootID: effRoot, Title: s.Title})
+			if len(buttons) < 4 {
+				buttons = append(buttons, feishu.ChoiceButton{
+					Label: fmt.Sprintf("Pin #%d (%s)", i+1, truncateID(s.ID)),
+					Type:  "default",
+					Value: map[string]any{
+						"action":     "reins_bind_session",
+						"chat_id":    msg.ChatID,
+						"harness":    s.Harness,
+						"scope":      s.Scope,
+						"session_id": s.ID,
+						"title":      s.Title,
+					},
+				})
+			}
 		}
 		c.sessions.SetListCache(msg.ChatID, cache)
 		if len(lines) == 0 {
 			lines = []string{"No discovered sessions yet."}
 		}
-		replyAndLog(feishu.BuildCardV2("Recent Harness Sessions", "Reply with `#1 <instruction>`", strings.Join(lines, "\n"), "OpenReins", "blue", nil))
+		sub := "Reply with `#1 <instruction>` or click Pin below"
+		if prefs.ProjectName != "" {
+			sub = fmt.Sprintf("Project: %s · %s", prefs.ProjectName, sub)
+		}
+		replyAndLog(feishu.BuildActionCardV2("Recent Harness Sessions", sub, strings.Join(lines, "\n"), "OpenReins", "blue", buttons))
 		return
 
 	case "handoff":
@@ -508,6 +718,7 @@ func (c *HostEntryController) processFeishuMessage(
 			TargetHarness:   plan.TargetHarness,
 			TargetScope:     defaultScope,
 			RootID:          effRoot,
+			SubPath:         effSubPath,
 			Mode:            "continue",
 			Instruction:     plan.Instruction,
 			Model:           effModel,
@@ -546,10 +757,27 @@ func (c *HostEntryController) processFeishuMessage(
 				hName = b.Harness
 				scName = b.Scope
 			}
+		} else if plan.Mode == "new" && !plan.ExplicitNew && sid == "" && prefs.PinnedSessionID != "" && (prefs.Harness == "" || hName == prefs.Harness) {
+			sid = prefs.PinnedSessionID
 		}
 		var atts []harness.PromptAttachment
 		for _, rel := range plan.Mentions {
 			atts = append(atts, harness.PromptAttachment{Name: filepath.Base(rel), RelPath: rel})
+		}
+		var downloadWarnings []string
+		for _, res := range resources {
+			data, mimeType, derr := client.DownloadMessageResource(ctx, msg.MessageID, res.Key, res.Type)
+			if derr != nil {
+				log.Printf("feishu ws: download resource msg=%s key=%s err=%v", msg.MessageID, res.Key, derr)
+				downloadWarnings = append(downloadWarnings, derr.Error())
+				continue
+			}
+			fname := ensureResourceExt(res.Name, mimeType, res.Type)
+			atts = append(atts, harness.PromptAttachment{
+				Name:     fname,
+				MimeType: mimeType,
+				DataB64:  base64.StdEncoding.EncodeToString(data),
+			})
 		}
 		runModel := effModel
 		if hName != effHarness && prefs.Model != "" {
@@ -560,6 +788,7 @@ func (c *HostEntryController) processFeishuMessage(
 			Harness:        hName,
 			Scope:          scName,
 			RootID:         effRoot,
+			SubPath:        effSubPath,
 			SessionID:      sid,
 			Prompt:         plan.Instruction,
 			Model:          runModel,
@@ -572,13 +801,26 @@ func (c *HostEntryController) processFeishuMessage(
 			return
 		}
 		sub := fmt.Sprintf("Run %s · Session #%s", run.RunID, truncateID(run.SessionID))
+		if prefs.ProjectName != "" {
+			sub = prefs.ProjectName + " · " + sub
+		}
 		if runModel != "" {
 			sub += " · " + runModel
 		}
+		var ackBody strings.Builder
+		ackBody.WriteString(fmt.Sprintf("**Prompt**: %s\n", plan.Instruction))
+		if len(resources) > 0 {
+			stagedCount := len(atts) - len(plan.Mentions)
+			ackBody.WriteString(fmt.Sprintf("**Attachments**: `%d/%d` downloaded\n", max(0, stagedCount), len(resources)))
+		}
+		if len(downloadWarnings) > 0 {
+			ackBody.WriteString("**Attachment Warning**: `" + strings.Join(downloadWarnings, "; ") + "`\n")
+		}
+		ackBody.WriteString("\n_Waiting for agent response…_")
 		ackCard := feishu.BuildCardV2(
 			"Running · "+hName,
 			sub,
-			fmt.Sprintf("**Prompt**: %s\n\n_Waiting for agent response…_", plan.Instruction),
+			ackBody.String(),
 			"Reply to this card to continue the same session",
 			"blue",
 			nil,
@@ -769,7 +1011,7 @@ func (c *HostEntryController) findCatalog(harnessID string) (harness.HarnessCata
 	return harness.HarnessCatalog{}, false
 }
 
-func (c *HostEntryController) buildHelpCard(activeHarness, activeRoot, activeModel, activeEffort, activePerm string) map[string]any {
+func (c *HostEntryController) buildHelpCard(chatID, activeHarness, activeRoot, activeProject, activeSubPath, activeModel, activeEffort, activePerm string) map[string]any {
 	modelDesc := activeModel
 	if modelDesc == "" {
 		modelDesc = "default"
@@ -781,19 +1023,29 @@ func (c *HostEntryController) buildHelpCard(activeHarness, activeRoot, activeMod
 	if modeDesc == "" {
 		modeDesc = "default"
 	}
+	projDesc := activeRoot
+	if activeProject != "" {
+		projDesc = activeProject
+		if activeSubPath != "" {
+			projDesc += " (`" + activeSubPath + "`)"
+		}
+	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("**Active**: Harness `%s` · Root `%s` · Model `%s` · Mode `%s`\n\n", activeHarness, activeRoot, modelDesc, modeDesc))
+	sb.WriteString(fmt.Sprintf("**Active**: Harness `%s` · Project %s · Model `%s` · Mode `%s`\n\n", activeHarness, projDesc, modelDesc, modeDesc))
 	sb.WriteString("**Remote Control Commands**\n")
 	sb.WriteString("- `help` / `帮助` / `/reins help` — Show this command card\n")
+	sb.WriteString("- `项目` / `projects` / `/reins projects` — Discover projects & auto-create dedicated Feishu group chats\n")
+	sb.WriteString("- `建群 <项目名|#N>` / `一键建群` — Auto-create project group chat & invite you\n")
 	sb.WriteString("- `hosts` / `roots` / `/reins cd <root_id>` — Host GPU/RAM status & workspace roots\n")
 	sb.WriteString("- `/reins use <harness>` or `@codex` / `@claude` / `@ag` — Switch active harness (or `@codex <task>` for one-off run)\n")
 	sb.WriteString("- `models` / `模型` / `/reins models` — Interactive Model Picker card\n")
 	sb.WriteString("- `/model <id|#N> [effort]` — Set model & effort (`low`/`medium`/`high`/`xhigh`/`reset`)\n")
 	sb.WriteString("- `/mode [perm]` — List or set permission mode (`plan`/`default`/`hitl`/`auto`/`turbo`)\n")
-	sb.WriteString("- `sessions` / `/reins sessions` — Recent numbered sessions (`#1 <task>` or quote-reply card)\n")
+	sb.WriteString("- `sessions` / `/reins sessions` — Recent numbered sessions (`#1 <task>`, click Pin, or quote-reply card)\n")
 	sb.WriteString("- `/reins handoff <harness> <task>` — Hand off quoted/last session to another harness\n")
 	sb.WriteString("- `clear` / `/clear` / `/new <task>` — Reset continuation pointer or start a fresh session\n")
+	sb.WriteString("- **Images & Files**: Send images, rich-text (`post`) with images, or files directly (or after a text prompt)\n")
 
 	if cat, ok := c.findCatalog(activeHarness); ok && len(cat.Actions) > 0 {
 		sb.WriteString(fmt.Sprintf("\n**CLI `/` Slash Commands (`%s`)**\n", activeHarness))
@@ -805,7 +1057,15 @@ func (c *HostEntryController) buildHelpCard(activeHarness, activeRoot, activeMod
 	sb.WriteString("- Use `@path/to/file` anywhere in your message (e.g. `explain @internal/entry/runtime.go`) to attach files.\n")
 	sb.WriteString("- Prefix with `@codex <task>`, `@claude <task>`, or `@ag <task>` to route directly to that harness.")
 
-	return feishu.BuildCardV2("OpenReins Remote Console", "Commands, Models, /Slash & @Mentions", sb.String(), "OpenReins v1", "blue", nil)
+	buttons := []feishu.ChoiceButton{{
+		Label: "项目群管理 · Projects",
+		Type:  "primary",
+		Value: map[string]any{
+			"action":  "reins_open_projects",
+			"chat_id": chatID,
+		},
+	}}
+	return feishu.BuildActionCardV2("OpenReins Remote Console", "Commands, Projects, Models & Media", sb.String(), "OpenReins v1", "blue", buttons)
 }
 
 func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel, activeEffort string) (map[string]any, []string) {
@@ -982,4 +1242,515 @@ func truncateID(id string) string {
 		return id
 	}
 	return id[:8]
+}
+
+// DiscoveredProject describes a project directory under an authorized workspace root.
+type DiscoveredProject struct {
+	Key          string
+	Name         string
+	DisplayPath  string
+	RootID       string
+	SubPath      string
+	AbsPath      string
+	SessionCount int
+	LastActive   int64
+	BoundChatID  string
+}
+
+func isProjectMarkerDir(absPath string) bool {
+	markers := []string{".git", "go.mod", "package.json", "pyproject.toml", "Cargo.toml", "CLAUDE.md", "AGENTS.md"}
+	for _, m := range markers {
+		if _, err := os.Stat(filepath.Join(absPath, m)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldSkipProjectDirName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "node_modules", "vendor", "dist", "build", "target", "archive", "venv", ".venv", "__pycache__":
+		return true
+	}
+	return false
+}
+
+func (c *HostEntryController) absPathForProject(rootID, subPath string) string {
+	info := c.harnessMgr.HostInfo()
+	for _, r := range info.Roots {
+		if r.ID == rootID {
+			if strings.TrimSpace(subPath) == "" {
+				return filepath.Clean(r.Path)
+			}
+			return filepath.Clean(filepath.Join(r.Path, filepath.FromSlash(subPath)))
+		}
+	}
+	return ""
+}
+
+func sessionMatchesProject(sessCWD, projAbs string) bool {
+	sc := strings.TrimRight(filepath.Clean(strings.TrimSpace(sessCWD)), `/\`)
+	pa := strings.TrimRight(filepath.Clean(strings.TrimSpace(projAbs)), `/\`)
+	if sc == "" || pa == "" {
+		return false
+	}
+	return strings.EqualFold(sc, pa) || strings.HasPrefix(strings.ToLower(sc), strings.ToLower(pa)+string(filepath.Separator))
+}
+
+func (c *HostEntryController) discoverProjects(ctx context.Context) []DiscoveredProject {
+	info := c.harnessMgr.HostInfo()
+	byKey := make(map[string]*DiscoveredProject)
+
+	addProj := func(root protocol.WorkspaceRoot, sub string) {
+		sub = filepath.ToSlash(strings.Trim(strings.TrimSpace(sub), `/\`))
+		if sub == "" || sub == "." {
+			return
+		}
+		abs := filepath.Clean(filepath.Join(root.Path, filepath.FromSlash(sub)))
+		key := root.ID + ":" + sub
+		if _, exists := byKey[key]; exists {
+			return
+		}
+		name := filepath.Base(abs)
+		byKey[key] = &DiscoveredProject{
+			Key:         key,
+			Name:        name,
+			DisplayPath: sub,
+			RootID:      root.ID,
+			SubPath:     sub,
+			AbsPath:     abs,
+		}
+	}
+
+	for _, r := range info.Roots {
+		rootClean := filepath.Clean(r.Path)
+		entries1, err := os.ReadDir(rootClean)
+		if err != nil {
+			continue
+		}
+		for _, d1 := range entries1 {
+			if !d1.IsDir() || shouldSkipProjectDirName(d1.Name()) {
+				continue
+			}
+			p1 := filepath.Join(rootClean, d1.Name())
+			entries2, _ := os.ReadDir(p1)
+			hasChildProject := false
+			for _, d2 := range entries2 {
+				if !d2.IsDir() || shouldSkipProjectDirName(d2.Name()) {
+					continue
+				}
+				p2 := filepath.Join(p1, d2.Name())
+				if isProjectMarkerDir(p2) {
+					hasChildProject = true
+					addProj(r, d1.Name()+"/"+d2.Name())
+				}
+			}
+			if !hasChildProject && isProjectMarkerDir(p1) {
+				addProj(r, d1.Name())
+			}
+		}
+	}
+
+	sessions, _ := c.harnessMgr.ListSessions(ctx, "", 80)
+	for _, s := range sessions {
+		sc := strings.TrimRight(strings.TrimSpace(s.CWD), `/\`)
+		if sc == "" {
+			continue
+		}
+		var best *DiscoveredProject
+		bestLen := -1
+		for _, p := range byKey {
+			if sessionMatchesProject(sc, p.AbsPath) && len(p.AbsPath) > bestLen {
+				best = p
+				bestLen = len(p.AbsPath)
+			}
+		}
+		if best == nil {
+			for _, r := range info.Roots {
+				rp := strings.TrimRight(filepath.Clean(r.Path), `/\`)
+				if len(sc) > len(rp) && strings.HasPrefix(strings.ToLower(sc), strings.ToLower(rp)+string(filepath.Separator)) {
+					rel := filepath.ToSlash(strings.TrimPrefix(sc[len(rp):], string(filepath.Separator)))
+					parts := strings.Split(rel, "/")
+					if len(parts) > 2 {
+						rel = parts[0] + "/" + parts[1]
+					}
+					if rel != "" {
+						addProj(r, rel)
+						best = byKey[r.ID+":"+rel]
+					}
+					break
+				}
+			}
+		}
+		if best != nil {
+			best.SessionCount++
+			if s.UpdatedAt > best.LastActive {
+				best.LastActive = s.UpdatedAt
+			}
+		}
+	}
+
+	out := make([]DiscoveredProject, 0, len(byKey))
+	for _, p := range byKey {
+		if cid, ok := c.sessions.LookupProjectChat(p.Key); ok {
+			p.BoundChatID = cid
+		}
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		hi := out[i].SessionCount > 0
+		hj := out[j].SessionCount > 0
+		if hi != hj {
+			return hi
+		}
+		if out[i].LastActive != out[j].LastActive {
+			return out[i].LastActive > out[j].LastActive
+		}
+		if out[i].BoundChatID != "" != (out[j].BoundChatID != "") {
+			return out[i].BoundChatID != ""
+		}
+		return strings.ToLower(out[i].DisplayPath) < strings.ToLower(out[j].DisplayPath)
+	})
+	return out
+}
+
+func (c *HostEntryController) resolveProjectTarget(ctx context.Context, chatID, targetRoot string, targetIdx int) (DiscoveredProject, error) {
+	projects := c.discoverProjects(ctx)
+	if len(projects) == 0 {
+		return DiscoveredProject{}, fmt.Errorf("未在授权目录中找到项目")
+	}
+	if targetIdx > 0 {
+		if key, ok := c.sessions.LookupProjectIndex(chatID, targetIdx); ok {
+			for _, p := range projects {
+				if p.Key == key {
+					return p, nil
+				}
+			}
+		}
+		if targetIdx <= len(projects) {
+			return projects[targetIdx-1], nil
+		}
+		return DiscoveredProject{}, fmt.Errorf("项目编号 #%d 不存在", targetIdx)
+	}
+	q := strings.ToLower(strings.TrimSpace(targetRoot))
+	if q == "" {
+		return DiscoveredProject{}, fmt.Errorf("请指定项目名称、路径或编号（先发 `项目` 查看）")
+	}
+	for _, p := range projects {
+		if strings.ToLower(p.Key) == q || strings.ToLower(p.DisplayPath) == q || strings.ToLower(p.Name) == q {
+			return p, nil
+		}
+	}
+	for _, p := range projects {
+		if strings.Contains(strings.ToLower(p.DisplayPath), q) || strings.Contains(strings.ToLower(p.Name), q) {
+			return p, nil
+		}
+	}
+	return DiscoveredProject{}, fmt.Errorf("未匹配到项目 %q，请发送 `项目` 查看列表", targetRoot)
+}
+
+func (c *HostEntryController) buildProjectsCard(ctx context.Context, chatID string) (map[string]any, []string) {
+	projects := c.discoverProjects(ctx)
+	var keys []string
+	var sb strings.Builder
+	var buttons []feishu.ChoiceButton
+
+	if len(projects) == 0 {
+		sb.WriteString("_暂未在工作区根目录下检测到项目（`.git` / `go.mod` / `package.json` 等）。_")
+		return feishu.BuildCardV2("Workspace Projects", "OpenReins", sb.String(), "OpenReins Project Router", "blue", nil), nil
+	}
+
+	sb.WriteString("按项目创建专属飞书群组（Bot 会自动建群并拉你入群；群内可直接发送任务或截图，互不串线）：\n\n")
+	maxShow := len(projects)
+	if maxShow > 12 {
+		maxShow = 12
+	}
+	for i := 0; i < maxShow; i++ {
+		p := projects[i]
+		keys = append(keys, p.Key)
+		status := "未建群"
+		if p.BoundChatID != "" {
+			status = "已建群 `" + truncateID(p.BoundChatID) + "`"
+		}
+		sessBadge := ""
+		if p.SessionCount > 0 {
+			sessBadge = fmt.Sprintf(" · **%d sessions**", p.SessionCount)
+		}
+		sb.WriteString(fmt.Sprintf("%d. **%s** (`%s`)%s — %s\n", i+1, p.Name, p.DisplayPath, sessBadge, status))
+
+		if len(buttons) < 6 {
+			lbl := fmt.Sprintf("建群 · %s", p.Name)
+			btnType := "default"
+			if p.BoundChatID != "" {
+				lbl = fmt.Sprintf("推送控制台 · %s", p.Name)
+			} else if p.SessionCount > 0 {
+				btnType = "primary"
+			}
+			buttons = append(buttons, feishu.ChoiceButton{
+				Label: lbl,
+				Type:  btnType,
+				Value: map[string]any{
+					"action":      "reins_open_project_group",
+					"chat_id":     chatID,
+					"project_key": p.Key,
+				},
+			})
+		}
+	}
+	buttons = append(buttons, feishu.ChoiceButton{
+		Label: "一键为活跃项目建群",
+		Type:  "primary",
+		Value: map[string]any{
+			"action":  "reins_sync_project_groups",
+			"chat_id": chatID,
+		},
+	})
+	sb.WriteString("\n也可以发送 `建群 <项目名>` 或 `建群 #1` 手动创建对应项目群。")
+	return feishu.BuildActionCardV2("Workspace Projects · 项目控制台", "每个项目独立飞书群 · 点击直接建群并拉你进入", sb.String(), "OpenReins Project Router", "blue", buttons), keys
+}
+
+func (c *HostEntryController) ensureProjectGroup(
+	ctx context.Context,
+	client *feishu.Client,
+	proj DiscoveredProject,
+	userOpenID, defaultHarness, defaultModel string,
+) (string, bool, error) {
+	if existingID, ok := c.sessions.LookupProjectChat(proj.Key); ok && existingID != "" {
+		if client.ChatExists(ctx, existingID) {
+			if userOpenID != "" {
+				_ = client.AddChatMembers(ctx, existingID, []string{userOpenID})
+			}
+			c.sendProjectWelcomeCard(ctx, client, existingID, proj, defaultHarness, defaultModel, false)
+			return existingID, false, nil
+		}
+		c.sessions.UnbindProjectChat(proj.Key)
+	}
+
+	if strings.TrimSpace(userOpenID) == "" {
+		return "", false, fmt.Errorf("尚未获取到你的飞书 open_id：请先向机器人发送一条任意消息后再试")
+	}
+
+	groupName := "Reins · " + proj.Name
+	desc := fmt.Sprintf("OpenReins 项目专属工作台 · %s (%s)", proj.AbsPath, proj.RootID)
+	newChatID, err := client.CreateProjectChat(ctx, groupName, desc, userOpenID)
+	if err != nil {
+		return "", false, err
+	}
+	c.sessions.BindProjectChat(proj.Key, newChatID, feishu.ChatPrefs{
+		RootID:         proj.RootID,
+		SubPath:        proj.SubPath,
+		ProjectName:    proj.Name,
+		ProjectKey:     proj.Key,
+		DedicatedGroup: true,
+		Harness:        defaultHarness,
+		Model:          defaultModel,
+	})
+	c.sendProjectWelcomeCard(ctx, client, newChatID, proj, defaultHarness, defaultModel, true)
+	return newChatID, true, nil
+}
+
+func (c *HostEntryController) sendProjectWelcomeCard(
+	ctx context.Context,
+	client *feishu.Client,
+	chatID string,
+	proj DiscoveredProject,
+	defaultHarness, defaultModel string,
+	created bool,
+) {
+	prefs := c.sessions.GetPrefs(chatID)
+	effHarness := firstString(prefs.Harness, defaultHarness)
+	effModel := firstString(prefs.Model, defaultModel, "Profile Default")
+
+	items, _ := c.harnessMgr.ListSessions(ctx, "", 40)
+	var projSessions []harness.SessionSummary
+	for _, s := range items {
+		if sessionMatchesProject(s.CWD, proj.AbsPath) {
+			projSessions = append(projSessions, s)
+		}
+	}
+
+	var sb strings.Builder
+	if created {
+		sb.WriteString(fmt.Sprintf("已为项目 **`%s`** 创建专属群组！\n", proj.Name))
+	} else {
+		sb.WriteString(fmt.Sprintf("项目 **`%s`** 专属控制台已就绪。\n", proj.Name))
+	}
+	sb.WriteString(fmt.Sprintf("- **Workspace**: `%s` (`%s`)\n", proj.AbsPath, proj.RootID))
+	sb.WriteString(fmt.Sprintf("- **Active Harness**: `%s` · **Model**: `%s`\n", effHarness, effModel))
+	sb.WriteString("- **使用方式**: 在本群**直接发消息或图片**即可在本项目目录下执行，无需 `@机器人`。\n")
+
+	var buttons []feishu.ChoiceButton
+	var cache []feishu.SessionBinding
+	if len(projSessions) > 0 {
+		sb.WriteString("\n**本项目最近会话**：\n")
+		limit := min(5, len(projSessions))
+		for i := 0; i < limit; i++ {
+			s := projSessions[i]
+			sb.WriteString(fmt.Sprintf("%d. `%s` **#%s** · %s\n", i+1, s.Harness, truncateID(s.ID), s.Title))
+			cache = append(cache, feishu.SessionBinding{Harness: s.Harness, Scope: s.Scope, SessionID: s.ID, RootID: proj.RootID, Title: s.Title})
+			if len(buttons) < 4 {
+				buttons = append(buttons, feishu.ChoiceButton{
+					Label: fmt.Sprintf("绑定会话 #%d (%s)", i+1, truncateID(s.ID)),
+					Type:  "default",
+					Value: map[string]any{
+						"action":     "reins_bind_session",
+						"chat_id":    chatID,
+						"harness":    s.Harness,
+						"scope":      s.Scope,
+						"session_id": s.ID,
+						"title":      s.Title,
+					},
+				})
+			}
+		}
+		c.sessions.SetListCache(chatID, cache)
+	} else {
+		sb.WriteString("\n_当前项目暂无历史会话，直接发送第一条指令即可开始。_")
+	}
+	buttons = append(buttons, feishu.ChoiceButton{
+		Label: "查看/切换模型 · Models",
+		Type:  "primary",
+		Value: map[string]any{
+			"action":  "reins_open_models",
+			"chat_id": chatID,
+			"harness": effHarness,
+		},
+	})
+	card := feishu.BuildActionCardV2("Project · "+proj.Name, proj.DisplayPath, sb.String(), "发送 `sessions` / `models` / `help` 管理本项目", "blue", buttons)
+	if _, err := client.ReplyCard(ctx, "", chatID, card); err != nil {
+		log.Printf("feishu ws: welcome card chat=%s err=%v", chatID, err)
+	}
+}
+
+func (c *HostEntryController) openOrCreateProjectGroupAsync(
+	client *feishu.Client,
+	originChatID, projKey, userOpenID, defaultHarness, defaultModel string,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	proj, err := c.resolveProjectTarget(ctx, originChatID, projKey, 0)
+	if err != nil {
+		if originChatID != "" {
+			_, _ = client.ReplyCard(ctx, "", originChatID, feishu.BuildCardV2("Project Not Found", projKey, err.Error(), "", "orange", nil))
+		}
+		return
+	}
+	groupChatID, created, err := c.ensureProjectGroup(ctx, client, proj, userOpenID, defaultHarness, defaultModel)
+	if err != nil {
+		log.Printf("feishu ws: create project group key=%s err=%v", projKey, err)
+		if originChatID != "" {
+			_, _ = client.ReplyCard(ctx, "", originChatID, feishu.BuildCardV2("创建项目群失败 · "+proj.Name, proj.DisplayPath, err.Error(), "请在飞书开放平台确认已开通 im:chat 权限并发布应用版本", "red", nil))
+		}
+		return
+	}
+	if originChatID != "" {
+		msg := fmt.Sprintf("已定位到 **`Reins · %s`** (`%s`)，并已刷新群内控制台。", proj.Name, groupChatID)
+		title := "Project Group Ready"
+		if created {
+			title = "Project Group Created"
+			msg = fmt.Sprintf("已创建 **`Reins · %s`** (`%s`) 并拉你入群！请前往该群继续对话。", proj.Name, groupChatID)
+		}
+		_, _ = client.ReplyCard(ctx, "", originChatID, feishu.BuildCardV2(title, proj.DisplayPath, msg, "OpenReins Project Router", "green", nil))
+	}
+}
+
+func (c *HostEntryController) runSyncActiveProjectGroups(
+	ctx context.Context,
+	client *feishu.Client,
+	userOpenID, defaultHarness, defaultModel string,
+) map[string]any {
+	projects := c.discoverProjects(ctx)
+	var targets []DiscoveredProject
+	for _, p := range projects {
+		if p.SessionCount > 0 {
+			targets = append(targets, p)
+		}
+	}
+	if len(targets) == 0 {
+		for i := 0; i < len(projects) && i < 5; i++ {
+			targets = append(targets, projects[i])
+		}
+	}
+	if len(targets) > 6 {
+		targets = targets[:6]
+	}
+	if len(targets) == 0 {
+		return feishu.BuildCardV2("No Projects Found", "Sync Projects", "未检测到可建群的工作区项目。", "", "orange", nil)
+	}
+
+	var lines []string
+	var errCount int
+	for _, p := range targets {
+		cid, created, err := c.ensureProjectGroup(ctx, client, p, userOpenID, defaultHarness, defaultModel)
+		if err != nil {
+			errCount++
+			lines = append(lines, fmt.Sprintf("- **%s** (`%s`): 失败 — `%s`", p.Name, p.DisplayPath, err.Error()))
+			continue
+		}
+		tag := "已存在"
+		if created {
+			tag = "新建并拉群"
+		}
+		lines = append(lines, fmt.Sprintf("- **%s** (`%s`): %s (`%s`)", p.Name, p.DisplayPath, tag, cid))
+	}
+	color := "green"
+	if errCount == len(targets) {
+		color = "red"
+	} else if errCount > 0 {
+		color = "orange"
+	}
+	return feishu.BuildCardV2("Project Groups Synced", fmt.Sprintf("Processed %d projects", len(targets)), strings.Join(lines, "\n"), "请在飞书群聊列表中进入对应项目群", color, nil)
+}
+
+func (c *HostEntryController) syncActiveProjectGroupsAsync(
+	client *feishu.Client,
+	originChatID, userOpenID, defaultHarness, defaultModel string,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	card := c.runSyncActiveProjectGroups(ctx, client, userOpenID, defaultHarness, defaultModel)
+	if originChatID != "" {
+		if _, err := client.ReplyCard(ctx, "", originChatID, card); err != nil {
+			log.Printf("feishu ws: sync project groups reply err=%v", err)
+		}
+	}
+}
+
+func ensureResourceExt(name, mimeType, resType string) string {
+	name = filepath.Base(strings.TrimSpace(name))
+	if name == "" || name == "." || name == ".." {
+		if resType == "image" {
+			name = "feishu-image"
+		} else {
+			name = "feishu-file"
+		}
+	}
+	if filepath.Ext(name) != "" {
+		return name
+	}
+	mt := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	switch mt {
+	case "image/png":
+		return name + ".png"
+	case "image/jpeg", "image/jpg":
+		return name + ".jpg"
+	case "image/webp":
+		return name + ".webp"
+	case "image/gif":
+		return name + ".gif"
+	case "application/pdf":
+		return name + ".pdf"
+	case "text/plain":
+		return name + ".txt"
+	case "application/json":
+		return name + ".json"
+	}
+	if resType == "image" {
+		return name + ".png"
+	}
+	return name
 }

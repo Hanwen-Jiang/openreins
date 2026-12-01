@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -436,4 +437,184 @@ func (c *Client) AppendLivingDoc(ctx context.Context, docToken, title, markdownB
 	}
 	defer resp.Body.Close()
 	return nil
+}
+
+// DownloadMessageResource downloads an image or file attachment from an inbound Feishu message.
+func (c *Client) DownloadMessageResource(ctx context.Context, messageID, fileKey, resType string) ([]byte, string, error) {
+	messageID = strings.TrimSpace(messageID)
+	fileKey = strings.TrimSpace(fileKey)
+	if messageID == "" || fileKey == "" {
+		return nil, "", fmt.Errorf("message_id and file_key are required")
+	}
+	if resType != "image" {
+		resType = "file"
+	}
+	tok, err := c.TenantToken(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	endpoint := fmt.Sprintf(
+		"https://open.feishu.cn/open-apis/im/v1/messages/%s/resources/%s?type=%s",
+		url.PathEscape(messageID),
+		url.PathEscape(fileKey),
+		url.QueryEscape(resType),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	dlClient := &http.Client{Timeout: 45 * time.Second}
+	resp, err := dlClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	ct := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	if resp.StatusCode >= 300 || strings.Contains(strings.ToLower(ct), "application/json") {
+		var out struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+		}
+		if json.Unmarshal(data, &out) == nil && (out.Code != 0 || resp.StatusCode >= 300) {
+			return nil, "", fmt.Errorf("feishu resource download (%d/%d): %s — ensure app has im:resource / im:message scopes", resp.StatusCode, out.Code, out.Msg)
+		}
+		if resp.StatusCode >= 300 {
+			return nil, "", fmt.Errorf("feishu resource download failed (HTTP %d)", resp.StatusCode)
+		}
+	}
+	if ct == "" || ct == "application/octet-stream" {
+		ct = http.DetectContentType(data)
+	}
+	return data, ct, nil
+}
+
+// CreateProjectChat creates a Feishu group chat for a project and invites userOpenID.
+func (c *Client) CreateProjectChat(ctx context.Context, name, description, userOpenID string) (string, error) {
+	tok, err := c.TenantToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	payload := map[string]any{
+		"name":        name,
+		"description": description,
+		"chat_mode":   "group",
+		"chat_type":   "private",
+	}
+	uid := strings.TrimSpace(userOpenID)
+	if uid != "" {
+		payload["user_id_list"] = []string{uid}
+	}
+	b, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://open.feishu.cn/open-apis/im/v1/chats?user_id_type=open_id&set_bot_manager=true",
+		bytes.NewReader(b))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var res struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			ChatID string `json:"chat_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", fmt.Errorf("feishu create chat decode error (HTTP %d): %w", resp.StatusCode, err)
+	}
+	if res.Code != 0 || res.Data.ChatID == "" {
+		return "", fmt.Errorf("feishu create chat (%d): %s — please enable 'im:chat' (创建群组 / 获取与更新群组信息) permission on the Feishu app and publish a version", res.Code, res.Msg)
+	}
+	if uid != "" {
+		// Best-effort guarantee that the user is invited to the new group.
+		_ = c.AddChatMembers(ctx, res.Data.ChatID, []string{uid})
+	}
+	return res.Data.ChatID, nil
+}
+
+// AddChatMembers invites one or more open_ids into an existing Feishu group chat.
+func (c *Client) AddChatMembers(ctx context.Context, chatID string, openIDs []string) error {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" || len(openIDs) == 0 {
+		return nil
+	}
+	tok, err := c.TenantToken(ctx)
+	if err != nil {
+		return err
+	}
+	b, _ := json.Marshal(map[string]any{"id_list": openIDs})
+	endpoint := fmt.Sprintf("https://open.feishu.cn/open-apis/im/v1/chats/%s/members?member_id_type=open_id", url.PathEscape(chatID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var res struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if json.Unmarshal(raw, &res) == nil && res.Code != 0 {
+		return fmt.Errorf("feishu add members (%d): %s", res.Code, res.Msg)
+	}
+	return nil
+}
+
+// ChatExists verifies whether a Feishu group chat still exists and is not dissolved.
+func (c *Client) ChatExists(ctx context.Context, chatID string) bool {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return false
+	}
+	tok, err := c.TenantToken(ctx)
+	if err != nil {
+		return false
+	}
+	endpoint := fmt.Sprintf("https://open.feishu.cn/open-apis/im/v1/chats/%s", url.PathEscape(chatID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var res struct {
+		Code int `json:"code"`
+		Data struct {
+			ChatStatus string `json:"chat_status"`
+			Dissolved  bool   `json:"dissolved"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &res) != nil || res.Code != 0 {
+		return false
+	}
+	if res.Data.Dissolved || strings.EqualFold(res.Data.ChatStatus, "dissolved") {
+		return false
+	}
+	return true
 }

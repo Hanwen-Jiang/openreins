@@ -96,6 +96,7 @@ type agDBRow struct {
 	ConversationID string `json:"conversation_id"`
 	Title          string `json:"title"`
 	WorkspaceURIs  string `json:"workspace_uris"`
+	ProjectID      string `json:"project_id"`
 	ParentID       string `json:"parent_conversation_id"`
 	NestingDepth   int    `json:"nesting_depth"`
 	Killed         int    `json:"killed"`
@@ -130,15 +131,28 @@ func loadAGSummariesDB(ctx context.Context, home string) map[string]agDBRow {
 	var raw []byte
 	if sqliteBin, err := exec.LookPath("sqlite3"); err == nil {
 		cmd := exec.CommandContext(tctx, sqliteBin, "-readonly", "-json", dbPath,
-			"SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth, CAST(killed AS INTEGER) AS killed FROM conversation_summaries")
+			"SELECT conversation_id, title, workspace_uris, project_id, parent_conversation_id, nesting_depth, CAST(killed AS INTEGER) AS killed FROM conversation_summaries")
 		cmd.Stdin = strings.NewReader("")
 		raw, _ = cmd.Output()
+		if len(raw) == 0 {
+			// Fallback for older schemas without project_id
+			cmd2 := exec.CommandContext(tctx, sqliteBin, "-readonly", "-json", dbPath,
+				"SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth, CAST(killed AS INTEGER) AS killed FROM conversation_summaries")
+			cmd2.Stdin = strings.NewReader("")
+			raw, _ = cmd2.Output()
+		}
 	}
 	if len(raw) == 0 {
 		if pyBin, err := exec.LookPath("python3"); err == nil {
 			script := `import json, sqlite3, sys
 c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-rows = [{"conversation_id": r[0] or "", "title": r[1] or "", "workspace_uris": r[2] or "", "parent_conversation_id": r[3] or "", "nesting_depth": int(r[4] or 0), "killed": int(r[5] or 0)} for r in c.execute("SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth, killed FROM conversation_summaries")]
+cols = {r[1] for r in c.execute("PRAGMA table_info(conversation_summaries)")}
+if "project_id" in cols:
+    q = "SELECT conversation_id, title, workspace_uris, project_id, parent_conversation_id, nesting_depth, killed FROM conversation_summaries"
+    rows = [{"conversation_id": r[0] or "", "title": r[1] or "", "workspace_uris": r[2] or "", "project_id": r[3] or "", "parent_conversation_id": r[4] or "", "nesting_depth": int(r[5] or 0), "killed": int(r[6] or 0)} for r in c.execute(q)]
+else:
+    q = "SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth, killed FROM conversation_summaries"
+    rows = [{"conversation_id": r[0] or "", "title": r[1] or "", "workspace_uris": r[2] or "", "project_id": "", "parent_conversation_id": r[3] or "", "nesting_depth": int(r[4] or 0), "killed": int(r[5] or 0)} for r in c.execute(q)]
 print(json.dumps(rows))`
 			cmd := exec.CommandContext(tctx, pyBin, "-c", script, dbPath)
 			cmd.Stdin = strings.NewReader("")
@@ -356,7 +370,8 @@ func (a *antigravityAdapter) GetTranscript(ctx context.Context, scopes *scope.Ma
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	logsDir := filepath.Join(home, ".gemini", "antigravity", "brain", filepath.Base(sessionID), ".system_generated", "logs")
+	resolvedID := resolveAGConversationID(home, sessionID)
+	logsDir := filepath.Join(home, ".gemini", "antigravity", "brain", filepath.Base(resolvedID), ".system_generated", "logs")
 	tpath := filepath.Join(logsDir, "transcript.jsonl")
 	raw, err := os.ReadFile(tpath)
 	if err != nil {
@@ -464,7 +479,7 @@ func (a *antigravityAdapter) StartRun(
 	}
 	model := ResolveAntigravityModelID(req.Model, req.Effort)
 
-	convID := strings.TrimSpace(req.SessionID)
+	convID := resolveAGConversationID(home, strings.TrimSpace(req.SessionID))
 	baselineIdx := 0
 	if convID == "" {
 		var created struct {
@@ -472,12 +487,20 @@ func (a *antigravityAdapter) StartRun(
 				ID string `json:"id"`
 			} `json:"conversation"`
 		}
-		err := dm.call(ctx, "CreateConversation", map[string]any{
+		projID := resolveAGProjectIDForCWD(ctx, home, hostCwd, scopes)
+		if projID == "" && strings.TrimSpace(hostCwd) != "" {
+			prompt = fmt.Sprintf("[Active Project Workspace: %s]\n\n", strings.TrimSpace(hostCwd)) + prompt
+		}
+		createReq := map[string]any{
 			"title":  truncateStr(strings.ReplaceAll(req.Prompt, "\n", " "), 48),
 			"model":  model,
 			"tags":   []string{"openreins"},
 			"prompt": []map[string]string{{"text": prompt}},
-		}, &created)
+		}
+		if projID != "" {
+			createReq["projectId"] = projID
+		}
+		err := dm.call(ctx, "CreateConversation", createReq, &created)
 		if err != nil {
 			return "", nil, err
 		}
@@ -494,10 +517,7 @@ func (a *antigravityAdapter) StartRun(
 		}
 		cmd := exec.CommandContext(ctx, agentapi, "send-message", convID, prompt)
 		cmd.Stdin = strings.NewReader("")
-		cmd.Env = append(os.Environ(),
-			"ANTIGRAVITY_LS_ADDRESS="+strings.TrimPrefix(dm.addr, "http://"),
-			"ANTIGRAVITY_CSRF_TOKEN="+dm.csrf,
-		)
+		cmd.Env = cleanAGClientEnv(os.Environ(), dm)
 		if out, cerr := cmd.CombinedOutput(); cerr != nil {
 			return convID, nil, fmt.Errorf("agentapi send-message: %w: %s", cerr, strings.TrimSpace(string(out)))
 		}
@@ -694,4 +714,109 @@ func extractUserRequestBody(raw string) string {
 		raw = raw[:idx]
 	}
 	return strings.TrimSpace(raw)
+}
+
+func resolveAGConversationID(home, rawID string) string {
+	rawID = strings.TrimSpace(rawID)
+	if rawID == "" {
+		return ""
+	}
+	brainDir := filepath.Join(home, ".gemini", "antigravity", "brain")
+	hasTranscript := func(id string) bool {
+		tp := filepath.Join(brainDir, filepath.Base(id), ".system_generated", "logs", "transcript.jsonl")
+		st, err := os.Stat(tp)
+		return err == nil && !st.IsDir()
+	}
+	if strings.Contains(rawID, "-") && hasTranscript(rawID) {
+		return rawID
+	}
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return rawID
+	}
+	prefix := strings.ToLower(rawID)
+	var bestID string
+	var bestHasHyphen bool
+	var bestMod int64
+	for _, de := range entries {
+		if !de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if !strings.HasPrefix(strings.ToLower(name), prefix) {
+			continue
+		}
+		tp := filepath.Join(brainDir, name, ".system_generated", "logs", "transcript.jsonl")
+		st, serr := os.Stat(tp)
+		if serr != nil || st.IsDir() {
+			continue
+		}
+		hasHyphen := strings.Contains(name, "-")
+		mod := st.ModTime().UnixNano()
+		if bestID == "" || (hasHyphen && !bestHasHyphen) || (hasHyphen == bestHasHyphen && mod > bestMod) {
+			bestID = name
+			bestHasHyphen = hasHyphen
+			bestMod = mod
+		}
+	}
+	if bestID != "" {
+		return bestID
+	}
+	return rawID
+}
+
+func resolveAGProjectIDForCWD(ctx context.Context, home, hostCwd string, scopes *scope.Manager) string {
+	normCwd := strings.TrimRight(strings.TrimSpace(hostCwd), `/\`)
+	if normCwd == "" {
+		return ""
+	}
+	rows := loadAGSummariesDB(ctx, home)
+	if len(rows) == 0 {
+		return ""
+	}
+	var parentFallback string
+	for _, r := range rows {
+		pid := strings.TrimSpace(r.ProjectID)
+		if pid == "" || pid == "outside-of-project" || strings.TrimSpace(r.WorkspaceURIs) == "" {
+			continue
+		}
+		var uris []string
+		if json.Unmarshal([]byte(r.WorkspaceURIs), &uris) != nil {
+			continue
+		}
+		for _, u := range uris {
+			p := normalizeWorkspaceURIOrPath(u, scopes)
+			if p == "" {
+				continue
+			}
+			if strings.EqualFold(p, normCwd) {
+				return pid
+			}
+			if parentFallback == "" && (strings.HasPrefix(normCwd, p+"/") || strings.HasPrefix(p, normCwd+"/")) {
+				parentFallback = pid
+			}
+		}
+	}
+	return parentFallback
+}
+
+func cleanAGClientEnv(base []string, dm agDaemon) []string {
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		switch {
+		case strings.HasPrefix(kv, "ANTIGRAVITY_CONVERSATION_ID="),
+			strings.HasPrefix(kv, "ANTIGRAVITY_SOURCE_METADATA="),
+			strings.HasPrefix(kv, "ANTIGRAVITY_TRAJECTORY_ID="),
+			strings.HasPrefix(kv, "ANTIGRAVITY_AGENT="),
+			strings.HasPrefix(kv, "ANTIGRAVITY_LS_ADDRESS="),
+			strings.HasPrefix(kv, "ANTIGRAVITY_CSRF_TOKEN="):
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out,
+		"ANTIGRAVITY_LS_ADDRESS="+strings.TrimPrefix(dm.addr, "http://"),
+		"ANTIGRAVITY_CSRF_TOKEN="+dm.csrf,
+	)
+	return out
 }

@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,37 +23,47 @@ type SessionBinding struct {
 	UpdatedAt int64  `json:"updated_at"`
 }
 
-// ChatPrefs stores per-chat default routing overrides set via /reins use, cd, model, or mode.
+// ChatPrefs stores per-chat default routing overrides set via /reins use, cd, model, mode, or project group bindings.
 type ChatPrefs struct {
-	RootID         string `json:"root_id,omitempty"`
-	Harness        string `json:"harness,omitempty"`
-	Scope          string `json:"scope,omitempty"`
-	Model          string `json:"model,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	PermissionMode string `json:"permission_mode,omitempty"`
+	RootID          string `json:"root_id,omitempty"`
+	SubPath         string `json:"sub_path,omitempty"`
+	ProjectName     string `json:"project_name,omitempty"`
+	ProjectKey      string `json:"project_key,omitempty"`
+	DedicatedGroup  bool   `json:"dedicated_group,omitempty"`
+	PinnedSessionID string `json:"pinned_session_id,omitempty"`
+	Harness         string `json:"harness,omitempty"`
+	Scope           string `json:"scope,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+	PermissionMode  string `json:"permission_mode,omitempty"`
 }
 
 // SessionStore persists Feishu message/thread bindings and #index session caches with 0600 permissions.
 type SessionStore struct {
-	mu              sync.RWMutex
-	path            string
-	MsgToSession    map[string]SessionBinding   `json:"msg_to_session"`
-	ThreadToSession map[string]SessionBinding   `json:"thread_to_session"`
-	ChatLastSession map[string]SessionBinding   `json:"chat_last_session"`
-	ChatListCache   map[string][]SessionBinding `json:"chat_list_cache"`
-	ChatModelCache  map[string][]string         `json:"chat_model_cache"`
-	ChatPrefs       map[string]ChatPrefs        `json:"chat_prefs"`
+	mu               sync.RWMutex
+	path             string
+	MsgToSession     map[string]SessionBinding   `json:"msg_to_session"`
+	ThreadToSession  map[string]SessionBinding   `json:"thread_to_session"`
+	ChatLastSession  map[string]SessionBinding   `json:"chat_last_session"`
+	ChatListCache    map[string][]SessionBinding `json:"chat_list_cache"`
+	ChatModelCache   map[string][]string         `json:"chat_model_cache"`
+	ChatProjectCache map[string][]string         `json:"chat_project_cache"`
+	ProjectChats     map[string]string           `json:"project_chats"`
+	ChatPrefs        map[string]ChatPrefs        `json:"chat_prefs"`
+	LastUserOpenID   string                      `json:"last_user_open_id,omitempty"`
 }
 
 func NewSessionStore(path string) *SessionStore {
 	s := &SessionStore{
-		path:            path,
-		MsgToSession:    map[string]SessionBinding{},
-		ThreadToSession: map[string]SessionBinding{},
-		ChatLastSession: map[string]SessionBinding{},
-		ChatListCache:   map[string][]SessionBinding{},
-		ChatModelCache:  map[string][]string{},
-		ChatPrefs:       map[string]ChatPrefs{},
+		path:             path,
+		MsgToSession:     map[string]SessionBinding{},
+		ThreadToSession:  map[string]SessionBinding{},
+		ChatLastSession:  map[string]SessionBinding{},
+		ChatListCache:    map[string][]SessionBinding{},
+		ChatModelCache:   map[string][]string{},
+		ChatProjectCache: map[string][]string{},
+		ProjectChats:     map[string]string{},
+		ChatPrefs:        map[string]ChatPrefs{},
 	}
 	if path != "" {
 		if raw, err := os.ReadFile(path); err == nil {
@@ -71,6 +82,12 @@ func NewSessionStore(path string) *SessionStore {
 			}
 			if s.ChatModelCache == nil {
 				s.ChatModelCache = map[string][]string{}
+			}
+			if s.ChatProjectCache == nil {
+				s.ChatProjectCache = map[string][]string{}
+			}
+			if s.ProjectChats == nil {
+				s.ProjectChats = map[string]string{}
 			}
 			if s.ChatPrefs == nil {
 				s.ChatPrefs = map[string]ChatPrefs{}
@@ -178,8 +195,104 @@ func (s *SessionStore) ClearChatLast(chatID string) {
 	}
 	s.mu.Lock()
 	delete(s.ChatLastSession, chatID)
+	if p, ok := s.ChatPrefs[chatID]; ok && p.PinnedSessionID != "" {
+		p.PinnedSessionID = ""
+		s.ChatPrefs[chatID] = p
+	}
 	s.saveLocked()
 	s.mu.Unlock()
+}
+
+func (s *SessionStore) RememberUserOpenID(openID string) {
+	openID = strings.TrimSpace(openID)
+	if openID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.LastUserOpenID != openID {
+		s.LastUserOpenID = openID
+		s.saveLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *SessionStore) GetLastUserOpenID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.LastUserOpenID
+}
+
+func (s *SessionStore) BindProjectChat(projectKey, chatID string, initPrefs ChatPrefs) {
+	projectKey = strings.TrimSpace(projectKey)
+	chatID = strings.TrimSpace(chatID)
+	if projectKey == "" || chatID == "" {
+		return
+	}
+	s.mu.Lock()
+	s.ProjectChats[projectKey] = chatID
+	p := s.ChatPrefs[chatID]
+	if initPrefs.RootID != "" {
+		p.RootID = initPrefs.RootID
+	}
+	if initPrefs.SubPath != "" {
+		p.SubPath = initPrefs.SubPath
+	}
+	if initPrefs.ProjectName != "" {
+		p.ProjectName = initPrefs.ProjectName
+	}
+	p.ProjectKey = projectKey
+	p.DedicatedGroup = true
+	if p.Harness == "" && initPrefs.Harness != "" {
+		p.Harness = initPrefs.Harness
+	}
+	if p.Model == "" && initPrefs.Model != "" {
+		p.Model = initPrefs.Model
+	}
+	s.ChatPrefs[chatID] = p
+	s.saveLocked()
+	s.mu.Unlock()
+}
+
+func (s *SessionStore) LookupProjectChat(projectKey string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cid, ok := s.ProjectChats[strings.TrimSpace(projectKey)]
+	return cid, ok && cid != ""
+}
+
+func (s *SessionStore) UnbindProjectChat(projectKey string) {
+	s.mu.Lock()
+	if _, ok := s.ProjectChats[strings.TrimSpace(projectKey)]; ok {
+		delete(s.ProjectChats, strings.TrimSpace(projectKey))
+		s.saveLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *SessionStore) IsBoundProjectChat(chatID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ChatPrefs[chatID].DedicatedGroup
+}
+
+func (s *SessionStore) SetProjectCache(chatID string, keys []string) {
+	if chatID == "" {
+		return
+	}
+	s.mu.Lock()
+	s.ChatProjectCache[chatID] = keys
+	s.saveLocked()
+	s.mu.Unlock()
+}
+
+func (s *SessionStore) LookupProjectIndex(chatID string, idx int) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := s.ChatProjectCache[chatID]
+	if idx >= 1 && idx <= len(items) {
+		return items[idx-1], true
+	}
+	return "", false
 }
 
 func (s *SessionStore) LastSession(chatID string) (SessionBinding, bool) {
@@ -204,10 +317,195 @@ func (s *SessionStore) UpdatePrefs(chatID string, fn func(*ChatPrefs)) {
 	s.mu.Unlock()
 }
 
+// IncomingResource describes an inbound Feishu image or file resource extracted from text/image/file/post messages.
+type IncomingResource struct {
+	Key  string
+	Type string // "image" | "file"
+	Name string
+}
+
+// ExtractIncomingContent parses Feishu message content across text, image, file/media, and rich-text post payloads.
+func ExtractIncomingContent(messageType, rawContent string) (string, []IncomingResource, bool) {
+	rawContent = strings.TrimSpace(rawContent)
+	if rawContent == "" {
+		return "", nil, false
+	}
+	mt := strings.ToLower(strings.TrimSpace(messageType))
+	switch mt {
+	case "", "text":
+		var obj struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal([]byte(rawContent), &obj) == nil {
+			txt := obj.Text
+			return txt, nil, strings.Contains(txt, "@_user_")
+		}
+		return "", nil, false
+
+	case "image":
+		var obj struct {
+			ImageKey string `json:"image_key"`
+		}
+		if json.Unmarshal([]byte(rawContent), &obj) == nil && strings.TrimSpace(obj.ImageKey) != "" {
+			return "", []IncomingResource{{
+				Key:  strings.TrimSpace(obj.ImageKey),
+				Type: "image",
+				Name: "feishu-image",
+			}}, false
+		}
+		return "", nil, false
+
+	case "file", "media", "audio":
+		var obj struct {
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+			ImageKey string `json:"image_key"`
+		}
+		if json.Unmarshal([]byte(rawContent), &obj) == nil {
+			var res []IncomingResource
+			if fk := strings.TrimSpace(obj.FileKey); fk != "" {
+				name := strings.TrimSpace(obj.FileName)
+				if name == "" {
+					name = "feishu-" + mt
+				}
+				res = append(res, IncomingResource{Key: fk, Type: "file", Name: name})
+			} else if ik := strings.TrimSpace(obj.ImageKey); ik != "" {
+				res = append(res, IncomingResource{Key: ik, Type: "image", Name: "feishu-image"})
+			}
+			return "", res, false
+		}
+		return "", nil, false
+
+	case "post":
+		type postDoc struct {
+			Title   string             `json:"title"`
+			Content [][]map[string]any `json:"content"`
+		}
+		var doc postDoc
+		_ = json.Unmarshal([]byte(rawContent), &doc)
+		if doc.Title == "" && len(doc.Content) == 0 {
+			var localized map[string]postDoc
+			if json.Unmarshal([]byte(rawContent), &localized) == nil {
+				for _, k := range []string{"zh_cn", "en_us", "ja_jp"} {
+					if pd, ok := localized[k]; ok && (pd.Title != "" || len(pd.Content) > 0) {
+						doc = pd
+						break
+					}
+				}
+				if doc.Title == "" && len(doc.Content) == 0 {
+					for _, pd := range localized {
+						if pd.Title != "" || len(pd.Content) > 0 {
+							doc = pd
+							break
+						}
+					}
+				}
+			}
+		}
+		var lines []string
+		if t := strings.TrimSpace(doc.Title); t != "" {
+			lines = append(lines, t)
+		}
+		var res []IncomingResource
+		seenKey := make(map[string]bool)
+		mentioned := false
+		for _, para := range doc.Content {
+			var lb strings.Builder
+			for _, node := range para {
+				tag, _ := node["tag"].(string)
+				switch strings.ToLower(strings.TrimSpace(tag)) {
+				case "text":
+					if s, _ := node["text"].(string); s != "" {
+						lb.WriteString(s)
+					}
+				case "a":
+					s, _ := node["text"].(string)
+					if s == "" {
+						s, _ = node["href"].(string)
+					}
+					lb.WriteString(s)
+				case "at":
+					mentioned = true
+					uid, _ := node["user_id"].(string)
+					uname, _ := node["user_name"].(string)
+					if !strings.HasPrefix(uid, "@_user_") {
+						if h := normalizeHarnessAlias(uname); h != "" && h != strings.ToLower(strings.TrimSpace(uname)) || isKnownHarnessName(uname) {
+							lb.WriteString("@" + strings.TrimSpace(uname) + " ")
+						}
+					}
+				case "code_block", "pre":
+					if s, _ := node["text"].(string); strings.TrimSpace(s) != "" {
+						lb.WriteString("\n```\n" + s + "\n```\n")
+					}
+				case "img":
+					if ik, _ := node["image_key"].(string); strings.TrimSpace(ik) != "" && !seenKey[ik] {
+						seenKey[ik] = true
+						res = append(res, IncomingResource{
+							Key:  strings.TrimSpace(ik),
+							Type: "image",
+							Name: fmt.Sprintf("feishu-image-%d", len(res)+1),
+						})
+					}
+				case "media":
+					if fk, _ := node["file_key"].(string); strings.TrimSpace(fk) != "" && !seenKey[fk] {
+						seenKey[fk] = true
+						fn, _ := node["file_name"].(string)
+						if strings.TrimSpace(fn) == "" {
+							fn = "feishu-media"
+						}
+						res = append(res, IncomingResource{
+							Key:  strings.TrimSpace(fk),
+							Type: "file",
+							Name: strings.TrimSpace(fn),
+						})
+					}
+				}
+			}
+			if line := strings.TrimSpace(lb.String()); line != "" {
+				lines = append(lines, line)
+			}
+		}
+		joined := strings.TrimSpace(strings.Join(lines, "\n"))
+		if strings.Contains(joined, "@_user_") {
+			mentioned = true
+		}
+		return joined, res, mentioned
+
+	default:
+		var obj struct {
+			Text     string `json:"text"`
+			ImageKey string `json:"image_key"`
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+		}
+		if json.Unmarshal([]byte(rawContent), &obj) == nil {
+			var res []IncomingResource
+			if obj.ImageKey != "" {
+				res = append(res, IncomingResource{Key: obj.ImageKey, Type: "image", Name: "feishu-image"})
+			}
+			if obj.FileKey != "" {
+				res = append(res, IncomingResource{Key: obj.FileKey, Type: "file", Name: obj.FileName})
+			}
+			return obj.Text, res, strings.Contains(obj.Text, "@_user_")
+		}
+		return "", nil, false
+	}
+}
+
+func isKnownHarnessName(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ag", "agy", "antigravity", "claude", "claude-code", "cc", "codex", "cx", "dsh", "deepseek", "opencode", "oc", "codebuddy", "workbuddy", "cb", "trae", "qoder":
+		return true
+	default:
+		return false
+	}
+}
+
 // DispatchPlan represents the parsed action from a Feishu message.
 type DispatchPlan struct {
-	Action         string // "help" | "hosts" | "roots" | "cd" | "use" | "models" | "model" | "mode" | "sessions" | "handoff" | "clear" | "run"
+	Action         string // "help" | "hosts" | "roots" | "projects" | "project_group" | "sync_projects" | "bind_project" | "cd" | "use" | "models" | "model" | "mode" | "sessions" | "handoff" | "clear" | "run"
 	Mode           string // "new" | "continue_quoted" | "continue_id" | "continue_index" | "continue_last"
+	ExplicitNew    bool
 	Harness        string
 	TargetHarness  string
 	TargetRoot     string
@@ -258,6 +556,25 @@ func finalizePlan(plan *DispatchPlan) *DispatchPlan {
 	return plan
 }
 
+func parseProjectGroupPlan(rest string) *DispatchPlan {
+	trimmed := strings.TrimSpace(rest)
+	if trimmed == "" {
+		return &DispatchPlan{Action: "projects"}
+	}
+	plan := &DispatchPlan{Action: "project_group"}
+	if strings.HasPrefix(trimmed, "#") {
+		if idx, err := strconv.Atoi(strings.TrimPrefix(trimmed, "#")); err == nil && idx >= 1 {
+			plan.TargetIndex = idx
+			return plan
+		}
+	} else if idx, err := strconv.Atoi(trimmed); err == nil && idx >= 1 {
+		plan.TargetIndex = idx
+		return plan
+	}
+	plan.TargetRoot = trimmed
+	return plan
+}
+
 func parseModelPlan(rest string) *DispatchPlan {
 	fields := strings.Fields(strings.TrimSpace(rest))
 	if len(fields) == 0 {
@@ -303,6 +620,14 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "hosts"}
 		case "roots":
 			return &DispatchPlan{Action: "roots"}
+		case "projects", "project-list":
+			return &DispatchPlan{Action: "projects"}
+		case "project", "group":
+			return parseProjectGroupPlan(rest)
+		case "sync-projects", "sync_projects":
+			return &DispatchPlan{Action: "sync_projects"}
+		case "bind":
+			return &DispatchPlan{Action: "bind_project", TargetRoot: rest}
 		case "cd":
 			return &DispatchPlan{Action: "cd", TargetRoot: rest}
 		case "use":
@@ -382,6 +707,10 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "hosts"}
 		case "roots", "/roots":
 			return &DispatchPlan{Action: "roots"}
+		case "projects", "/projects", "项目", "项目列表":
+			return &DispatchPlan{Action: "projects"}
+		case "sync-projects", "/sync-projects", "一键建群":
+			return &DispatchPlan{Action: "sync_projects"}
 		case "models", "/models", "模型":
 			return &DispatchPlan{Action: "models"}
 		case "model", "/model":
@@ -402,13 +731,17 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "use", Harness: normalizeHarnessAlias(rest)}
 		case "/cd":
 			return &DispatchPlan{Action: "cd", TargetRoot: rest}
+		case "/project", "project", "建群":
+			return parseProjectGroupPlan(rest)
+		case "/bind":
+			return &DispatchPlan{Action: "bind_project", TargetRoot: rest}
 		}
 	}
 
 	// Implicit quote-reply continuation inside a bound thread when bot is mentioned or P2P
 	if quoted != nil && addressed {
 		if m := forceNewRe.FindStringSubmatch(cleaned); m != nil {
-			return finalizePlan(&DispatchPlan{Action: "run", Mode: "new", Harness: quoted.Harness, Instruction: strings.TrimSpace(m[1])})
+			return finalizePlan(&DispatchPlan{Action: "run", Mode: "new", ExplicitNew: true, Harness: quoted.Harness, Instruction: strings.TrimSpace(m[1])})
 		}
 		return finalizePlan(&DispatchPlan{
 			Action:        "run",
@@ -429,7 +762,7 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 
 func resolveBody(harnessName, body string, quoted *SessionBinding) *DispatchPlan {
 	if m := forceNewRe.FindStringSubmatch(body); m != nil {
-		return &DispatchPlan{Action: "run", Mode: "new", Harness: harnessName, Instruction: strings.TrimSpace(m[1])}
+		return &DispatchPlan{Action: "run", Mode: "new", ExplicitNew: true, Harness: harnessName, Instruction: strings.TrimSpace(m[1])}
 	}
 	if m := indexRefRe.FindStringSubmatch(body); m != nil {
 		idx, _ := strconv.Atoi(m[1])

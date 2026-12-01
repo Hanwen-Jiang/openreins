@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowRightLeft,
-  Bot,
   ChevronDown,
   ChevronRight,
-  FolderGit2,
+  Folder,
+  FolderOpen,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Search,
@@ -29,7 +31,7 @@ import { AgentMonitor, type AgentRunState, type AgentRunStep, type AgentStepKind
 import { Badge } from "./ui/badge-clean";
 import { Button } from "./ui/button-clean";
 import { EmptyState } from "./ui/empty-state-clean";
-import { SegmentedControl } from "./ui/segmented-control-clean";
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "./ui/resizable-clean";
 import { Skeleton } from "./ui/shimmer-loader";
 import { Tooltip } from "./ui/tooltip-clean";
 
@@ -80,9 +82,24 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
   const [transcriptLoading, setTranscriptLoading] = useState(false);
 
   const [query, setQuery] = useState("");
+  const [searchVisible, setSearchVisible] = useState(false);
   const [scopeFilter, setScopeFilter] = useState<"all" | "wsl" | "windows">("all");
+  const [railOpen, setRailOpen] = useState<boolean>(() => localStorage.getItem("reins_chat_rail_open") !== "0");
+  const [railSizes, setRailSizes] = useState<number[]>(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("reins_chat_rail_sizes") || "");
+      if (Array.isArray(parsed) && parsed.length === 2 && parsed[0] > 0 && parsed[1] > 0) return parsed;
+    } catch {
+      // default
+    }
+    return [25, 75];
+  });
   const [collapsedHarnesses, setCollapsedHarnesses] = useState<Record<string, boolean>>({});
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    localStorage.setItem("reins_chat_rail_open", railOpen ? "1" : "0");
+  }, [railOpen]);
 
   const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string>("");
@@ -348,275 +365,293 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
   }, [queryFiltered, scopeFilter, probes]);
 
   const selectedWs = selectedSession ? normalizeWorkspace(selectedSession.cwd) : null;
+  const hasMultipleScopes = wslCount > 0 && winCount > 0;
 
   return (
     <div className="workbench-split">
-      {/* Left: 3-Level Harness > Workspace > Conversation Tree */}
-      <div className="tree-pane" style={{ width: 330, minWidth: 265 }}>
-        <div className="tree-header">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span style={{ fontWeight: 650, fontSize: 13 }}>Conversations</span>
-              <Badge count={sessions.length} max={999} tone="neutral" />
-            </div>
-            <div style={{ display: "flex", gap: 4 }}>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<Plus size={12} />}
-                onClick={() => {
-                  setSelectedRunId("");
-                  setSelectedSession(null);
-                  setTranscript([]);
-                }}
-              >
-                New
-              </Button>
-              <Tooltip content="Refresh sessions & probes">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  icon={<RefreshCw size={12} className={sessionsLoading ? "spin" : ""} />}
-                  aria-label="Refresh sessions"
-                  onClick={() => loadAll(true)}
-                />
-              </Tooltip>
-            </div>
-          </div>
-
-          <div style={{ position: "relative" }}>
-            <Search
-              size={13}
-              style={{ position: "absolute", left: 9, top: "50%", transform: "translateY(-50%)", color: "var(--muted)", pointerEvents: "none" }}
-            />
-            <input
-              className="input"
-              aria-label="Filter sessions or workspaces"
-              placeholder="Filter title or project…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              style={{ width: "100%", height: 29, paddingLeft: 28, fontSize: 12 }}
-            />
-          </div>
-
-          <SegmentedControl
-            aria-label="Filter sessions by scope"
-            size="sm"
-            fullWidth
-            value={scopeFilter}
-            onChange={(v) => setScopeFilter(v as "all" | "wsl" | "windows")}
-            options={[
-              { value: "all", label: "All", count: queryFiltered.length },
-              { value: "wsl", label: "WSL", count: wslCount },
-              { value: "windows", label: "Win", count: winCount },
-            ]}
-          />
-        </div>
-
-        <div className="tree-scroll">
-          {activeRunList.length > 0 && (
-            <div style={{ marginBottom: 12 }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: "var(--muted)", padding: "2px 8px 4px" }}>
-                Live Runs
-              </div>
-              {activeRunList.map((r) => {
-                const live = r.status === "running" || r.status === "waiting_approval";
-                return (
-                  <button
-                    key={r.run_id}
-                    className={`tree-row ${selectedRunId === r.run_id ? "active" : ""}`}
-                    onClick={() => {
-                      setSelectedRunId(r.run_id);
-                      setSelectedSession(null);
-                    }}
-                    style={{ flexDirection: "column", alignItems: "flex-start", gap: 4, padding: "7px 9px" }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, width: "100%" }}>
-                      <span className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>
-                        {HARNESS_LABELS[r.harness] || r.harness}
-                      </span>
-                      <span style={{ marginLeft: "auto" }}>
-                        <Badge tone={runStatusTone(r.status)} live={live} dot={!live}>
-                          {r.status}
-                        </Badge>
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 12,
-                        color: "var(--text-2)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        width: "100%",
+      <ResizablePanelGroup
+        key={railOpen ? "open" : "closed"}
+        direction="horizontal"
+        onLayout={(sizes) => {
+          if (railOpen && sizes.length === 2 && sizes[0] > 0 && sizes[1] > 0) {
+            setRailSizes(sizes);
+            localStorage.setItem("reins_chat_rail_sizes", JSON.stringify(sizes));
+          }
+        }}
+      >
+        {railOpen && (
+          <>
+            <ResizablePanel defaultSize={railSizes[0]} minSize={17} maxSize={42} collapsible style={{ overflow: "hidden" }}>
+              {/* Left: Calm Antigravity-Style Conversations Rail */}
+              <div className="tree-pane">
+                <div className="rail-top">
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="rail-new-btn"
+                      onClick={() => {
+                        setSelectedRunId("");
+                        setSelectedSession(null);
+                        setTranscript([]);
                       }}
                     >
-                      {r.events[0]?.content || r.run_id}
+                      <Plus size={14} style={{ color: "var(--muted)", flexShrink: 0 }} />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        New Conversation
+                      </span>
+                    </button>
+                    <Tooltip content="Search sessions" side="bottom">
+                      <button
+                        type="button"
+                        className="btn ghost icon-only"
+                        style={{ width: 30, height: 30 }}
+                        aria-label="Toggle session search"
+                        aria-pressed={searchVisible}
+                        onClick={() => setSearchVisible((v) => !v)}
+                      >
+                        <Search size={14} />
+                      </button>
+                    </Tooltip>
+                    <Tooltip content="Refresh sessions & probes" side="bottom">
+                      <button
+                        type="button"
+                        className="btn ghost icon-only"
+                        style={{ width: 30, height: 30 }}
+                        aria-label="Refresh sessions"
+                        onClick={() => loadAll(true)}
+                      >
+                        <RefreshCw size={13} className={sessionsLoading ? "spin" : ""} />
+                      </button>
+                    </Tooltip>
+                  </div>
+
+                  {(searchVisible || query !== "") && (
+                    <div style={{ position: "relative" }}>
+                      <Search
+                        size={13}
+                        style={{ position: "absolute", left: 9, top: "50%", transform: "translateY(-50%)", color: "var(--muted)", pointerEvents: "none" }}
+                      />
+                      <input
+                        className="input"
+                        autoFocus
+                        aria-label="Filter sessions or workspaces"
+                        placeholder="Filter title or project…"
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        style={{ width: "100%", height: 29, paddingLeft: 28, fontSize: 12 }}
+                      />
                     </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+                  )}
 
-          {sessionsLoading && sessions.length === 0 ? (
-            <div aria-busy="true" aria-label="Loading sessions" style={{ padding: "8px 6px", display: "flex", flexDirection: "column", gap: 10 }}>
-              {[70, 56, 84, 62, 78, 52].map((w, idx) => (
-                <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 6, padding: "4px 4px" }}>
-                  <Skeleton width={`${w}%`} height={11} />
-                  <Skeleton width="90%" height={9} />
+                  {(hasMultipleScopes || scopeFilter !== "all") && (
+                    <div className="rail-scope-pills" role="group" aria-label="Filter sessions by scope">
+                      <button
+                        type="button"
+                        className={`rail-scope-pill ${scopeFilter === "all" ? "active" : ""}`}
+                        onClick={() => setScopeFilter("all")}
+                      >
+                        All <span className="tabular">{queryFiltered.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`rail-scope-pill ${scopeFilter === "wsl" ? "active" : ""}`}
+                        onClick={() => setScopeFilter("wsl")}
+                      >
+                        WSL <span className="tabular">{wslCount}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`rail-scope-pill ${scopeFilter === "windows" ? "active" : ""}`}
+                        onClick={() => setScopeFilter("windows")}
+                      >
+                        Win <span className="tabular">{winCount}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
-              ))}
-            </div>
-          ) : treeGroups.length === 0 ? (
-            <EmptyState
-              bare
-              title={query ? "No matches" : "No sessions yet"}
-              text={query ? "Try another keyword or clear filters." : "Start a new conversation below."}
-            />
-          ) : (
-            treeGroups.map((hg) => {
-              const hOpen = qLower ? true : !collapsedHarnesses[hg.id];
-              return (
-                <div key={hg.id} className="session-tree-harness">
-                  <button
-                    type="button"
-                    className="session-tree-harness-btn"
-                    aria-expanded={hOpen}
-                    onClick={() => setCollapsedHarnesses((p) => ({ ...p, [hg.id]: hOpen }))}
-                  >
-                    {hOpen ? <ChevronDown size={13} style={{ color: "var(--muted)" }} /> : <ChevronRight size={13} style={{ color: "var(--muted)" }} />}
-                    <Bot size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                    <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {hg.label}
-                    </span>
-                    {hg.running && <Badge tone="info" live>Live</Badge>}
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--muted)", fontWeight: 500 }}>
-                      {hg.total}
-                    </span>
-                  </button>
 
-                  {hOpen &&
-                    hg.workspaces.map((ws, wsIdx) => {
-                      const wsId = `${hg.id}::${ws.key}`;
-                      const containsSelected = selectedSession
-                        ? ws.sessions.some((s) => s.id === selectedSession.id && s.harness === selectedSession.harness)
-                        : false;
-                      const defaultOpen = Boolean(qLower) || containsSelected || wsIdx < 2;
-                      const wsOpen = expandedWorkspaces[wsId] ?? defaultOpen;
+                <div className="tree-scroll" style={{ paddingTop: 2 }}>
+                  {activeRunList.length > 0 && (
+                    <div style={{ marginBottom: 8 }}>
+                      <div className="rail-section-hdr" style={{ cursor: "default" }}>
+                        <span>Live Runs</span>
+                        <span className="tabular" style={{ marginLeft: "auto" }}>{activeRunList.length}</span>
+                      </div>
+                      {activeRunList.map((r) => {
+                        const live = r.status === "running" || r.status === "waiting_approval";
+                        const isSel = selectedRunId === r.run_id;
+                        return (
+                          <button
+                            type="button"
+                            key={r.run_id}
+                            className={`rail-conv-row ${isSel ? "active" : ""}`}
+                            title={r.events[0]?.content || r.run_id}
+                            onClick={() => {
+                              setSelectedRunId(r.run_id);
+                              setSelectedSession(null);
+                            }}
+                          >
+                            <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                              <span className={`status-dot ${live ? "online" : ""}`} />
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {r.events[0]?.content || `${HARNESS_LABELS[r.harness] || r.harness} · ${r.run_id}`}
+                              </span>
+                            </span>
+                            <span className="tabular" style={{ fontSize: 11, color: "var(--muted)", flexShrink: 0 }}>
+                              {r.status === "completed" ? "done" : r.status}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
+                  {sessionsLoading && sessions.length === 0 ? (
+                    <div aria-busy="true" aria-label="Loading sessions" style={{ padding: "8px 6px", display: "flex", flexDirection: "column", gap: 10 }}>
+                      {[70, 56, 84, 62, 78, 52].map((w, idx) => (
+                        <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 6, padding: "4px 4px" }}>
+                          <Skeleton width={`${w}%`} height={11} />
+                          <Skeleton width="90%" height={9} />
+                        </div>
+                      ))}
+                    </div>
+                  ) : treeGroups.length === 0 ? (
+                    <EmptyState
+                      bare
+                      title={query ? "No matches" : "No sessions yet"}
+                      text={query ? "Try another keyword or clear filters." : "Start a new conversation below."}
+                    />
+                  ) : (
+                    treeGroups.map((hg) => {
+                      const hOpen = qLower ? true : !collapsedHarnesses[hg.id];
                       return (
-                        <div key={wsId}>
-                          <div className="session-tree-ws-row">
-                            <button
-                              type="button"
-                              className="session-tree-ws-btn"
-                              aria-expanded={wsOpen}
-                              title={ws.rawCwd || ws.label}
-                              onClick={() => setExpandedWorkspaces((p) => ({ ...p, [wsId]: !wsOpen }))}
-                            >
-                              {wsOpen ? (
-                                <ChevronDown size={12} style={{ color: "var(--muted)", flexShrink: 0 }} />
-                              ) : (
-                                <ChevronRight size={12} style={{ color: "var(--muted)", flexShrink: 0 }} />
-                              )}
-                              <FolderGit2 size={12} style={{ color: "var(--muted)", flexShrink: 0 }} />
-                              <span style={{ fontWeight: 550, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                {ws.label}
-                              </span>
-                              {ws.hint && (
-                                <span
-                                  className="mono"
-                                  style={{
-                                    fontSize: 10.5,
-                                    color: "var(--muted)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                    flexShrink: 2,
-                                  }}
-                                >
-                                  {ws.hint}
-                                </span>
-                              )}
-                              <span className="tabular" style={{ marginLeft: "auto", fontSize: 10.5, color: "var(--muted)", flexShrink: 0 }}>
-                                {ws.sessions.length}
-                              </span>
-                            </button>
-                            <Tooltip content={`New ${hg.label} chat in ${ws.label}`}>
-                              <button
-                                type="button"
-                                className="btn ghost icon-only"
-                                style={{ width: 22, height: 22, flexShrink: 0 }}
-                                aria-label={`New ${hg.label} session in ${ws.label}`}
-                                onClick={() => startNewInWorkspace(hg.id, ws.rawCwd, ws.sessions[0]?.scope || scope)}
-                              >
-                                <Plus size={11} />
-                              </button>
-                            </Tooltip>
-                          </div>
+                        <div key={hg.id} style={{ marginBottom: 4 }}>
+                          <button
+                            type="button"
+                            className="rail-section-hdr"
+                            aria-expanded={hOpen}
+                            onClick={() => setCollapsedHarnesses((p) => ({ ...p, [hg.id]: hOpen }))}
+                          >
+                            {hOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {hg.label}
+                            </span>
+                            {hg.running && <span className="status-dot online" title="Running" />}
+                            <span className="tabular" style={{ marginLeft: "auto" }}>
+                              {hg.total}
+                            </span>
+                          </button>
 
-                          {wsOpen &&
-                            ws.sessions.map((s) => {
-                              const isSel =
-                                !selectedRunId &&
-                                selectedSession?.id === s.id &&
-                                selectedSession?.harness === s.harness;
+                          {hOpen &&
+                            hg.workspaces.map((ws, wsIdx) => {
+                              const wsId = `${hg.id}::${ws.key}`;
+                              const containsSelected = selectedSession
+                                ? ws.sessions.some((s) => s.id === selectedSession.id && s.harness === selectedSession.harness)
+                                : false;
+                              const defaultOpen = Boolean(qLower) || containsSelected || wsIdx < 2;
+                              const wsOpen = expandedWorkspaces[wsId] ?? defaultOpen;
+
                               return (
-                                <button
-                                  type="button"
-                                  key={`${s.harness}:${s.id}`}
-                                  className={`session-tree-conv ${isSel ? "active" : ""}`}
-                                  onClick={() => openSession(s)}
-                                >
-                                  <div style={{ minWidth: 0, flex: 1 }}>
-                                    <div
-                                      style={{
-                                        fontSize: 12,
-                                        lineHeight: 1.4,
-                                        color: isSel ? "var(--text)" : "var(--text-2)",
-                                        fontWeight: isSel ? 550 : 450,
-                                        overflow: "hidden",
-                                        display: "-webkit-box",
-                                        WebkitLineClamp: 2,
-                                        WebkitBoxOrient: "vertical",
-                                      }}
+                                <div key={wsId}>
+                                  <div className="rail-ws-row">
+                                    <button
+                                      type="button"
+                                      className="rail-ws-btn"
+                                      aria-expanded={wsOpen}
+                                      title={ws.rawCwd || ws.label}
+                                      onClick={() => setExpandedWorkspaces((p) => ({ ...p, [wsId]: !wsOpen }))}
                                     >
-                                      {s.title}
+                                      {wsOpen ? (
+                                        <FolderOpen size={13} style={{ color: "var(--muted)", flexShrink: 0 }} />
+                                      ) : (
+                                        <Folder size={13} style={{ color: "var(--muted)", flexShrink: 0 }} />
+                                      )}
+                                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                        {ws.label}
+                                      </span>
+                                      <span className="tabular" style={{ marginLeft: "auto", fontSize: 11, color: "var(--muted)", fontWeight: 400, flexShrink: 0 }}>
+                                        {ws.sessions.length}
+                                      </span>
+                                    </button>
+                                    <Tooltip content={`New ${hg.label} chat in ${ws.label}`}>
+                                      <button
+                                        type="button"
+                                        className="btn ghost icon-only rail-ws-add"
+                                        style={{ width: 22, height: 22, flexShrink: 0 }}
+                                        aria-label={`New ${hg.label} session in ${ws.label}`}
+                                        onClick={() => startNewInWorkspace(hg.id, ws.rawCwd, ws.sessions[0]?.scope || scope)}
+                                      >
+                                        <Plus size={12} />
+                                      </button>
+                                    </Tooltip>
+                                  </div>
+
+                                  {wsOpen && (
+                                    <div className="rail-conv-group">
+                                      {ws.sessions.map((s) => {
+                                        const isSel =
+                                          !selectedRunId &&
+                                          selectedSession?.id === s.id &&
+                                          selectedSession?.harness === s.harness;
+                                        return (
+                                          <button
+                                            type="button"
+                                            key={`${s.harness}:${s.id}`}
+                                            className={`rail-conv-row ${isSel ? "active" : ""}`}
+                                            title={`${s.title} (${s.scope})`}
+                                            onClick={() => openSession(s)}
+                                          >
+                                            <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                              {s.status === "running" && <span className="status-dot online" />}
+                                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                                {s.title}
+                                              </span>
+                                            </span>
+                                            <span className="tabular" style={{ fontSize: 11, color: "var(--muted)", fontWeight: 400, flexShrink: 0 }}>
+                                              {formatRelTime(s.updated_at)}
+                                            </span>
+                                          </button>
+                                        );
+                                      })}
                                     </div>
-                                  </div>
-                                  <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2, flexShrink: 0 }}>
-                                    <span className="tabular" style={{ fontSize: 10.5, color: "var(--muted)" }}>
-                                      {formatRelTime(s.updated_at)}
-                                    </span>
-                                    <span className="mono" style={{ fontSize: 9.5, color: "var(--muted)" }}>
-                                      {s.scope === "windows" ? "win" : s.scope}
-                                    </span>
-                                  </div>
-                                </button>
+                                  )}
+                                </div>
                               );
                             })}
                         </div>
                       );
-                    })}
+                    })
+                  )}
                 </div>
-              );
-            })
-          )}
-        </div>
-      </div>
+              </div>
+            </ResizablePanel>
+            <ResizableHandle withHandle aria-label="Resize conversations sidebar" />
+          </>
+        )}
 
-      {/* Right: Thread + Live AgentMonitor + Floating Composer + Handoff */}
-      <div className="editor-pane">
-        <div className="pane-toolbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <span style={{ fontWeight: 600, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {activeRun
-                ? `${HARNESS_LABELS[activeRun.harness] || activeRun.harness} · ${activeRun.run_id}`
-                : selectedSession
-                  ? selectedSession.title
-                  : "New Conversation"}
-            </span>
+        <ResizablePanel defaultSize={railOpen ? railSizes[1] : 100} minSize={45} style={{ overflow: "hidden" }}>
+          {/* Right: Thread + Live AgentMonitor + Floating Composer + Handoff */}
+          <div className="editor-pane">
+            <div className="pane-toolbar">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Tooltip content={railOpen ? "Collapse conversations sidebar" : "Expand conversations sidebar"} side="bottom">
+                  <button
+                    type="button"
+                    className="btn ghost icon-only"
+                    style={{ width: 26, height: 26, flexShrink: 0 }}
+                    aria-label={railOpen ? "Collapse conversations sidebar" : "Expand conversations sidebar"}
+                    onClick={() => setRailOpen((v) => !v)}
+                  >
+                    {railOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+                  </button>
+                </Tooltip>
+                <span style={{ fontWeight: 600, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {activeRun
+                    ? `${HARNESS_LABELS[activeRun.harness] || activeRun.harness} · ${activeRun.run_id}`
+                    : selectedSession
+                      ? selectedSession.title
+                      : "New Conversation"}
+                </span>
             {selectedWs && selectedWs.label !== "General" && (
               <Badge tone="neutral" title={selectedSession?.cwd}>
                 {selectedWs.label}
@@ -764,7 +799,9 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
           onSubmitRun={submitComposerRun}
           onCancelRun={() => activeRun && cancelRun(activeRun.run_id)}
         />
-      </div>
+          </div>
+        </ResizablePanel>
+      </ResizablePanelGroup>
 
       <HandoffModal
         open={handoffOpen}

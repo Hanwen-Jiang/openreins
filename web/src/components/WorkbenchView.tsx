@@ -17,6 +17,7 @@ import { GitPanel } from "./GitPanel";
 import { Badge } from "./ui/badge-clean";
 import { Button } from "./ui/button-clean";
 import { EmptyState } from "./ui/empty-state-clean";
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "./ui/resizable-clean";
 import { Select } from "./ui/select-clean";
 import { Tooltip } from "./ui/tooltip-clean";
 import { TreeView, type TreeNode } from "./ui/tree-view-clean";
@@ -48,6 +49,8 @@ export const WorkbenchView: React.FC<Props> = ({
   const [fileError, setFileError] = useState("");
   const [creating, setCreating] = useState<"file" | "dir" | null>(null);
   const [newName, setNewName] = useState("");
+  const [filesOpen, setFilesOpen] = useState(true);
+  const [gitOpen, setGitOpen] = useState(true);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadDir = async (rel: string) => {
@@ -183,137 +186,161 @@ export const WorkbenchView: React.FC<Props> = ({
     description: `${r.mode.toUpperCase()} · ${r.path}`,
   }));
 
+  const editorDefault = 100 - (filesOpen ? 22 : 0) - (gitOpen ? 26 : 0);
+
   return (
     <div className="workbench-split">
-      <div className="tree-pane">
-        <div className="tree-header">
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <Select
-                size="sm"
-                aria-label="Workspace root"
-                options={rootOptions}
-                value={activeRoot.id}
-                onChange={(val) => onSelectRoot(val)}
-              />
-            </div>
-            <Badge tone={rw ? "success" : "warning"}>{activeRoot.mode.toUpperCase()}</Badge>
-          </div>
+      <ResizablePanelGroup key={`${filesOpen ? "f" : ""}-${gitOpen ? "g" : ""}`} direction="horizontal">
+        {filesOpen && (
+          <>
+            <ResizablePanel defaultSize={22} minSize={15} maxSize={38} collapsible style={{ overflow: "hidden" }}>
+              <div className="tree-pane">
+                <div className="tree-header">
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <Select
+                        size="sm"
+                        aria-label="Workspace root"
+                        options={rootOptions}
+                        value={activeRoot.id}
+                        onChange={(val) => onSelectRoot(val)}
+                      />
+                    </div>
+                    <Badge tone={rw ? "success" : "warning"}>{activeRoot.mode.toUpperCase()}</Badge>
+                  </div>
 
-          <div
-            className="mono"
-            style={{ fontSize: 11, color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-            title={activeRoot.path}
-          >
-            {activeRoot.path}
-          </div>
+                  <div
+                    className="mono"
+                    style={{ fontSize: 11, color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                    title={activeRoot.path}
+                  >
+                    {activeRoot.path}
+                  </div>
 
-          <div style={{ display: "flex", gap: 4 }}>
-            <Button variant="secondary" size="sm" style={{ flex: 1 }} icon={<Search size={12} />} onClick={onOpenSearch}>
-              Search <span className="mono" style={{ fontSize: 10.5, opacity: 0.7 }}>⌘K</span>
-            </Button>
-            <Tooltip content="New file">
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<FilePlus size={13} />}
-                disabled={!rw}
-                aria-label="New file"
-                onClick={() => setCreating("file")}
-              />
-            </Tooltip>
-            <Tooltip content="New folder">
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<FolderPlus size={13} />}
-                disabled={!rw}
-                aria-label="New folder"
-                onClick={() => setCreating("dir")}
-              />
-            </Tooltip>
-            <Tooltip content="Upload file">
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<Upload size={13} />}
-                disabled={!rw}
-                aria-label="Upload file"
-                onClick={() => uploadInputRef.current?.click()}
-              />
-            </Tooltip>
-            <Tooltip content="Refresh tree">
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<RefreshCw size={12} />}
-                aria-label="Refresh tree"
-                onClick={() => loadDir(currentDir)}
-              />
-            </Tooltip>
-            <input
-              ref={uploadInputRef}
-              type="file"
-              style={{ display: "none" }}
-              onChange={(e) => handleUpload(e.target.files)}
-            />
-          </div>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <Button variant="secondary" size="sm" style={{ flex: 1 }} icon={<Search size={12} />} onClick={onOpenSearch}>
+                      Search <span className="mono" style={{ fontSize: 10.5, opacity: 0.7 }}>⌘K</span>
+                    </Button>
+                    <Tooltip content="New file">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={<FilePlus size={13} />}
+                        disabled={!rw}
+                        aria-label="New file"
+                        onClick={() => setCreating("file")}
+                      />
+                    </Tooltip>
+                    <Tooltip content="New folder">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={<FolderPlus size={13} />}
+                        disabled={!rw}
+                        aria-label="New folder"
+                        onClick={() => setCreating("dir")}
+                      />
+                    </Tooltip>
+                    <Tooltip content="Upload file">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={<Upload size={13} />}
+                        disabled={!rw}
+                        aria-label="Upload file"
+                        onClick={() => uploadInputRef.current?.click()}
+                      />
+                    </Tooltip>
+                    <Tooltip content="Refresh tree">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={<RefreshCw size={12} />}
+                        aria-label="Refresh tree"
+                        onClick={() => loadDir(currentDir)}
+                      />
+                    </Tooltip>
+                    <input
+                      ref={uploadInputRef}
+                      type="file"
+                      style={{ display: "none" }}
+                      onChange={(e) => handleUpload(e.target.files)}
+                    />
+                  </div>
 
-          {creating && (
-            <form onSubmit={submitCreate} style={{ display: "flex", gap: 4 }}>
-              <input
-                className="input mono"
-                autoFocus
-                placeholder={creating === "dir" ? "folder-name" : "file.ts"}
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                style={{ flex: 1, height: 26, fontSize: 12 }}
-              />
-              <Button variant="primary" size="sm" type="submit">
-                Add
-              </Button>
-            </form>
-          )}
-        </div>
+                  {creating && (
+                    <form onSubmit={submitCreate} style={{ display: "flex", gap: 4 }}>
+                      <input
+                        className="input mono"
+                        autoFocus
+                        placeholder={creating === "dir" ? "folder-name" : "file.ts"}
+                        value={newName}
+                        onChange={(e) => setNewName(e.target.value)}
+                        style={{ flex: 1, height: 26, fontSize: 12 }}
+                      />
+                      <Button variant="primary" size="sm" type="submit">
+                        Add
+                      </Button>
+                    </form>
+                  )}
+                </div>
 
-        <div className="tree-scroll">
-          {treeNodes.length === 0 ? (
-            <EmptyState bare title="Empty directory" text="No files visible in this root." />
-          ) : (
-            <TreeView
-              aria-label="Workspace files"
-              items={treeNodes}
-              expanded={expanded}
-              onExpandedChange={(next) => {
-                setExpanded(next);
-                next.forEach((id) => {
-                  if (!dirMap[id]) loadDir(id);
-                });
-              }}
-              selected={activeFile?.path ?? null}
-              onSelect={(id, node) => {
-                if (node.children !== undefined) {
-                  setCurrentDir(id);
-                  if (!dirMap[id]) loadDir(id);
-                } else {
-                  openFile(id);
-                }
-              }}
-              emptyText="Loading…"
-            />
-          )}
-        </div>
-      </div>
+                <div className="tree-scroll">
+                  {treeNodes.length === 0 ? (
+                    <EmptyState bare title="Empty directory" text="No files visible in this root." />
+                  ) : (
+                    <TreeView
+                      aria-label="Workspace files"
+                      items={treeNodes}
+                      expanded={expanded}
+                      onExpandedChange={(next) => {
+                        setExpanded(next);
+                        next.forEach((id) => {
+                          if (!dirMap[id]) loadDir(id);
+                        });
+                      }}
+                      selected={activeFile?.path ?? null}
+                      onSelect={(id, node) => {
+                        if (node.children !== undefined) {
+                          setCurrentDir(id);
+                          if (!dirMap[id]) loadDir(id);
+                        } else {
+                          openFile(id);
+                        }
+                      }}
+                      emptyText="Loading…"
+                    />
+                  )}
+                </div>
+              </div>
+            </ResizablePanel>
+            <ResizableHandle withHandle aria-label="Resize workspace files sidebar" />
+          </>
+        )}
 
-      <FileViewer
-        rpc={rpc}
-        rootId={activeRoot.id}
-        file={activeFile}
-        errorMsg={fileError}
-        onSaved={(u) => setActiveFile(u)}
-      />
+        <ResizablePanel defaultSize={editorDefault} minSize={30} style={{ overflow: "hidden" }}>
+          <FileViewer
+            rpc={rpc}
+            rootId={activeRoot.id}
+            file={activeFile}
+            errorMsg={fileError}
+            onSaved={(u) => setActiveFile(u)}
+            filesOpen={filesOpen}
+            onToggleFiles={() => setFilesOpen((v) => !v)}
+            gitOpen={gitOpen}
+            onToggleGit={() => setGitOpen((v) => !v)}
+          />
+        </ResizablePanel>
 
-      <GitPanel rpc={rpc} rootId={activeRoot.id} subPath={currentDir} />
+        {gitOpen && (
+          <>
+            <ResizableHandle withHandle aria-label="Resize git panel" />
+            <ResizablePanel defaultSize={26} minSize={18} maxSize={42} collapsible style={{ overflow: "hidden" }}>
+              <GitPanel rpc={rpc} rootId={activeRoot.id} subPath={currentDir} />
+            </ResizablePanel>
+          </>
+        )}
+      </ResizablePanelGroup>
     </div>
   );
 };

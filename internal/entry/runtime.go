@@ -23,6 +23,9 @@ type HostEntryController struct {
 
 	mu      sync.Mutex
 	wsLoops map[string]context.CancelFunc
+
+	seenMu  sync.Mutex
+	seenIDs map[string]time.Time
 }
 
 func NewHostEntryController(hm *harness.Manager, sessionStorePath string) *HostEntryController {
@@ -30,7 +33,29 @@ func NewHostEntryController(hm *harness.Manager, sessionStorePath string) *HostE
 		harnessMgr: hm,
 		sessions:   feishu.NewSessionStore(sessionStorePath),
 		wsLoops:    make(map[string]context.CancelFunc),
+		seenIDs:    make(map[string]time.Time),
 	}
+}
+
+func (c *HostEntryController) markSeen(id string) bool {
+	if id == "" {
+		return true
+	}
+	now := time.Now()
+	c.seenMu.Lock()
+	defer c.seenMu.Unlock()
+	if exp, ok := c.seenIDs[id]; ok && now.Before(exp) {
+		return false
+	}
+	if len(c.seenIDs) > 512 {
+		for k, exp := range c.seenIDs {
+			if !now.Before(exp) {
+				delete(c.seenIDs, k)
+			}
+		}
+	}
+	c.seenIDs[id] = now.Add(10 * time.Minute)
+	return true
 }
 
 func (c *HostEntryController) Close() {
@@ -159,6 +184,17 @@ func (c *HostEntryController) syncFeishuWS(connID string, enabled bool, appID, a
 	}()
 }
 
+type feishuIncomingMessage struct {
+	MessageID string `json:"message_id"`
+	ParentID  string `json:"parent_id"`
+	RootID    string `json:"root_id"`
+	ThreadID  string `json:"thread_id"`
+	ChatID    string `json:"chat_id"`
+	ChatType  string `json:"chat_type"`
+	Content   string `json:"content"`
+	Mentions  []any  `json:"mentions"`
+}
+
 func (c *HostEntryController) handleFeishuWSPayload(
 	ctx context.Context,
 	client *feishu.Client,
@@ -169,35 +205,45 @@ func (c *HostEntryController) handleFeishuWSPayload(
 	payload []byte,
 ) ([]byte, error) {
 	var ev struct {
-		Header struct {
+		EventType string `json:"event_type"`
+		Header    struct {
+			EventID   string `json:"event_id"`
 			EventType string `json:"event_type"`
 		} `json:"header"`
+		Action struct {
+			Value map[string]any `json:"value"`
+		} `json:"action"`
+		Context struct {
+			OpenChatID    string `json:"open_chat_id"`
+			OpenMessageID string `json:"open_message_id"`
+		} `json:"context"`
 		Event struct {
-			Message struct {
-				MessageID string `json:"message_id"`
-				ParentID  string `json:"parent_id"`
-				RootID    string `json:"root_id"`
-				ThreadID  string `json:"thread_id"`
-				ChatID    string `json:"chat_id"`
-				ChatType  string `json:"chat_type"`
-				Content   string `json:"content"`
-				Mentions  []any  `json:"mentions"`
-			} `json:"message"`
-			Action struct {
+			Message feishuIncomingMessage `json:"message"`
+			Action  struct {
 				Value map[string]any `json:"value"`
 			} `json:"action"`
+			Context struct {
+				OpenChatID    string `json:"open_chat_id"`
+				OpenMessageID string `json:"open_message_id"`
+			} `json:"context"`
 		} `json:"event"`
 	}
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return nil, err
 	}
 
-	if ev.Header.EventType == "card.action.trigger" || msgType == "card" {
+	eventType := firstString(ev.Header.EventType, ev.EventType)
+	if eventType == "card.action.trigger" || msgType == "card" {
 		val := ev.Event.Action.Value
+		if len(val) == 0 {
+			val = ev.Action.Value
+		}
 		actionName, _ := val["action"].(string)
+		valChatID, _ := val["chat_id"].(string)
+		chatID := firstString(valChatID, ev.Event.Context.OpenChatID, ev.Context.OpenChatID)
+
 		switch actionName {
 		case "reins_select_model":
-			chatID, _ := val["chat_id"].(string)
 			targetHarness, _ := val["harness"].(string)
 			chosenModel, _ := val["model"].(string)
 			chosenEffort, _ := val["effort"].(string)
@@ -220,16 +266,21 @@ func (c *HostEntryController) handleFeishuWSPayload(
 				label += " · " + chosenEffort
 			}
 			card := feishu.BuildCardV2("Model Updated", targetHarness, fmt.Sprintf("Active model for this chat switched to **`%s`**.", label), "Send any prompt or `/reins models` to switch again", "green", nil)
-			return json.Marshal(map[string]any{"card": map[string]any{"type": "raw", "data": card}})
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "success", "content": "Model switched to " + label},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
 
 		case "reins_select_mode":
-			chatID, _ := val["chat_id"].(string)
 			chosenMode, _ := val["mode"].(string)
 			if chatID != "" {
 				c.sessions.UpdatePrefs(chatID, func(p *feishu.ChatPrefs) { p.PermissionMode = chosenMode })
 			}
 			card := feishu.BuildCardV2("Permission Mode Updated", chosenMode, fmt.Sprintf("Execution mode for this chat set to **`%s`**.", chosenMode), "OpenReins Remote Console", "green", nil)
-			return json.Marshal(map[string]any{"card": map[string]any{"type": "raw", "data": card}})
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "success", "content": "Mode set to " + chosenMode},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
 		}
 
 		if aid, _ := val["approval_id"].(string); aid != "" {
@@ -249,19 +300,42 @@ func (c *HostEntryController) handleFeishuWSPayload(
 				color,
 				nil,
 			)
-			return json.Marshal(map[string]any{"card": map[string]any{"type": "raw", "data": card}})
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "success", "content": fmt.Sprintf("Tool %s", label)},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
 		}
-		return []byte(`{}`), nil
+		return nil, nil
 	}
 
-	if ev.Header.EventType != "im.message.receive_v1" {
-		return []byte(`{}`), nil
+	if eventType != "im.message.receive_v1" {
+		return nil, nil
 	}
 
 	msg := ev.Event.Message
 	if len(chatAllow) > 0 && !chatAllow[msg.ChatID] {
-		return []byte(`{}`), nil
+		return nil, nil
 	}
+	dedupKey := firstString(msg.MessageID, ev.Header.EventID)
+	if !c.markSeen(dedupKey) {
+		return nil, nil
+	}
+
+	// Acknowledge immediately (<3s limit) and run dispatch/API replies asynchronously
+	go func() {
+		mctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		c.processFeishuMessage(mctx, client, defaultRootID, defaultScope, defaultHarness, defaultModel, livingDoc, msg)
+	}()
+	return nil, nil
+}
+
+func (c *HostEntryController) processFeishuMessage(
+	ctx context.Context,
+	client *feishu.Client,
+	defaultRootID, defaultScope, defaultHarness, defaultModel, livingDoc string,
+	msg feishuIncomingMessage,
+) {
 	var contentObj struct {
 		Text string `json:"text"`
 	}
@@ -291,7 +365,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 
 	plan := feishu.ParseMessage(contentObj.Text, quotedPtr, effHarness, addressed)
 	if plan == nil {
-		return []byte(`{}`), nil
+		return
 	}
 
 	replyAndLog := func(card map[string]any) string {
@@ -305,17 +379,17 @@ func (c *HostEntryController) handleFeishuWSPayload(
 	switch plan.Action {
 	case "help":
 		replyAndLog(c.buildHelpCard(effHarness, effRoot, effModel, effEffort, effPerm))
-		return []byte(`{}`), nil
+		return
 
 	case "hosts":
 		card := feishu.BuildCardV2("Host & GPU Telemetry", "OpenReins Workstation", c.buildHostsMarkdown(), "OpenReins Remote Console", "blue", nil)
 		replyAndLog(card)
-		return []byte(`{}`), nil
+		return
 
 	case "roots":
 		card := feishu.BuildCardV2("Workspace Roots", "Switch with `/reins cd <root_id>`", c.buildRootsMarkdown(effRoot), "OpenReins Remote Console", "blue", nil)
 		replyAndLog(card)
-		return []byte(`{}`), nil
+		return
 
 	case "use":
 		targetH := plan.Harness
@@ -331,17 +405,17 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			p.Harness = targetH
 		})
 		replyAndLog(feishu.BuildCardV2("Harness Switched", msg.ChatID, fmt.Sprintf("Default harness set to **`%s`**.\nUse `/reins models` to view or pick its models.", targetH), "OpenReins", "green", nil))
-		return []byte(`{}`), nil
+		return
 
 	case "cd":
 		c.sessions.UpdatePrefs(msg.ChatID, func(p *feishu.ChatPrefs) { p.RootID = plan.TargetRoot })
 		replyAndLog(feishu.BuildCardV2("Workspace Root Switched", msg.ChatID, fmt.Sprintf("Default root set to `%s`.", plan.TargetRoot), "OpenReins", "green", nil))
-		return []byte(`{}`), nil
+		return
 
 	case "clear":
 		c.sessions.ClearChatLast(msg.ChatID)
 		replyAndLog(feishu.BuildCardV2("Context Reset", msg.ChatID, "Cleared cached session pointer for this chat. Your next message will open a fresh conversation (unless you quote-reply a specific card).", "OpenReins", "blue", nil))
-		return []byte(`{}`), nil
+		return
 
 	case "models":
 		targetH := effHarness
@@ -351,7 +425,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 		card, ids := c.buildModelsCard(msg.ChatID, targetH, effModel, effEffort)
 		c.sessions.SetModelCache(msg.ChatID, ids)
 		replyAndLog(card)
-		return []byte(`{}`), nil
+		return
 
 	case "model":
 		chosen := strings.TrimSpace(plan.Model)
@@ -359,7 +433,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			mid, ok := c.sessions.LookupModelIndex(msg.ChatID, plan.TargetIndex)
 			if !ok {
 				replyAndLog(feishu.BuildCardV2("Model Not Found", effHarness, fmt.Sprintf("Model index `#%d` is not cached. Run `/reins models` first.", plan.TargetIndex), "", "orange", nil))
-				return []byte(`{}`), nil
+				return
 			}
 			chosen = mid
 		}
@@ -382,12 +456,12 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			disp += " · effort=" + plan.Effort
 		}
 		replyAndLog(feishu.BuildCardV2("Model Updated", effHarness, fmt.Sprintf("Active model for this chat set to **`%s`**.", disp), "OpenReins", "green", nil))
-		return []byte(`{}`), nil
+		return
 
 	case "mode":
 		if strings.TrimSpace(plan.PermissionMode) == "" {
 			replyAndLog(c.buildModesCard(msg.ChatID, effHarness, effPerm))
-			return []byte(`{}`), nil
+			return
 		}
 		chosenMode := plan.PermissionMode
 		if chosenMode == "reset" {
@@ -399,7 +473,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			disp = "Harness Default"
 		}
 		replyAndLog(feishu.BuildCardV2("Permission Mode Updated", effHarness, fmt.Sprintf("Execution mode for this chat set to **`%s`**.", disp), "OpenReins", "green", nil))
-		return []byte(`{}`), nil
+		return
 
 	case "sessions":
 		items, _ := c.harnessMgr.ListSessions(ctx, plan.Harness, 8)
@@ -414,7 +488,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			lines = []string{"No discovered sessions yet."}
 		}
 		replyAndLog(feishu.BuildCardV2("Recent Harness Sessions", "Reply with `#1 <instruction>`", strings.Join(lines, "\n"), "OpenReins", "blue", nil))
-		return []byte(`{}`), nil
+		return
 
 	case "handoff":
 		src := quotedPtr
@@ -425,7 +499,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 		}
 		if src == nil || src.SessionID == "" {
 			replyAndLog(feishu.BuildCardV2("Handoff Needs Source Session", effHarness, "Quote-reply any OpenReins session card (or run a session in this chat first), then type `/reins handoff <harness> <task>`.", "", "orange", nil))
-			return []byte(`{}`), nil
+			return
 		}
 		run, err := c.harnessMgr.Handoff(ctx, harness.HandoffRequest{
 			SourceHarness:   src.Harness,
@@ -440,7 +514,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 		})
 		if err != nil {
 			replyAndLog(feishu.BuildCardV2("Handoff Failed", plan.TargetHarness, err.Error(), "", "red", nil))
-			return []byte(`{}`), nil
+			return
 		}
 		ackCard := feishu.BuildCardV2(
 			fmt.Sprintf("Handoff · %s -> %s", src.Harness, run.Harness),
@@ -454,7 +528,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 		binding := feishu.SessionBinding{Harness: run.Harness, Scope: run.Scope, SessionID: run.SessionID, RootID: effRoot, Model: effModel}
 		c.sessions.Bind(binding, []string{msg.MessageID, replyMID}, msg.ThreadID, msg.RootID, msg.ChatID)
 		go c.watchRunToFeishu(client, binding, msg.ChatID, replyMID, msg.ThreadID, msg.RootID, livingDoc, plan.Instruction, run)
-		return []byte(`{}`), nil
+		return
 
 	case "run":
 		sid := plan.TargetSession
@@ -495,7 +569,7 @@ func (c *HostEntryController) handleFeishuWSPayload(
 		})
 		if err != nil {
 			replyAndLog(feishu.BuildCardV2("Run Failed", hName, err.Error(), "", "red", nil))
-			return []byte(`{}`), nil
+			return
 		}
 		sub := fmt.Sprintf("Run %s · Session #%s", run.RunID, truncateID(run.SessionID))
 		if runModel != "" {
@@ -520,7 +594,6 @@ func (c *HostEntryController) handleFeishuWSPayload(
 		c.sessions.Bind(binding, []string{msg.MessageID, replyMID}, msg.ThreadID, msg.RootID, msg.ChatID)
 		go c.watchRunToFeishu(client, binding, msg.ChatID, replyMID, msg.ThreadID, msg.RootID, livingDoc, plan.Instruction, run)
 	}
-	return []byte(`{}`), nil
 }
 
 func (c *HostEntryController) watchRunToFeishu(
@@ -757,30 +830,31 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 	sb.WriteString("\n\n")
 
 	addOption := func(id, label, defEffort string, efforts []string) {
-		if id == "" || seen[id] {
+		canon := strings.TrimPrefix(id, "orchestrator:")
+		if canon == "" || seen[canon] {
 			return
 		}
-		seen[id] = true
-		ids = append(ids, id)
+		seen[canon] = true
+		ids = append(ids, canon)
 		idx := len(ids)
 		effStr := ""
 		if len(efforts) > 0 {
 			effStr = " [" + strings.Join(efforts, "/") + "]"
 		}
-		sb.WriteString(fmt.Sprintf("%d. `%s` — %s%s\n", idx, id, label, effStr))
+		sb.WriteString(fmt.Sprintf("%d. `%s` — %s%s\n", idx, canon, label, effStr))
 		if len(buttons) < 8 {
 			btnType := "default"
-			if id == activeModel {
+			if canon == activeModel || id == activeModel {
 				btnType = "primary"
 			}
 			buttons = append(buttons, feishu.ChoiceButton{
-				Label: fmt.Sprintf("#%d %s", idx, label),
+				Label: fmt.Sprintf("#%d %s", idx, shortModelLabel(label)),
 				Type:  btnType,
 				Value: map[string]any{
 					"action":  "reins_select_model",
 					"chat_id": chatID,
 					"harness": targetHarness,
-					"model":   id,
+					"model":   canon,
 					"effort":  defEffort,
 				},
 			})
@@ -890,6 +964,17 @@ func firstString(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func shortModelLabel(label string) string {
+	s := strings.TrimSpace(label)
+	for _, pfx := range []string{"Gemini 4 ", "Gemini ", "Claude ", "GPT-"} {
+		if strings.HasPrefix(s, pfx) && len(s) > len(pfx)+2 {
+			s = strings.TrimPrefix(s, pfx)
+			break
+		}
+	}
+	return s
 }
 
 func truncateID(id string) string {

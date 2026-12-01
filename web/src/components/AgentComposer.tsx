@@ -717,13 +717,13 @@ function toPickerModels(models: ModelOption[]): PickerModel[] {
   const out: PickerModel[] = [];
 
   const pushOpt = (m: ModelOption) => {
-    const id = m.id;
-    if (seen.has(id)) return;
-    seen.add(id);
-    const meta = rateModel(id);
+    const cleanId = m.id.startsWith("orchestrator:") ? m.id.slice("orchestrator:".length) : m.id;
+    if (seen.has(cleanId)) return;
+    seen.add(cleanId);
+    const meta = rateModel(cleanId);
     out.push({
-      id,
-      name: m.label || id || "Default",
+      id: cleanId,
+      name: m.label || cleanId || "Default",
       description: meta.desc,
       speed: meta.speed,
       quality: meta.quality,

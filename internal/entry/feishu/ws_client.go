@@ -191,6 +191,12 @@ func writeBytesField(buf *bytes.Buffer, fieldNum uint64, val []byte) {
 // WSHandler handles decoded Feishu event JSON payloads and returns an optional response payload (e.g. updated card).
 type WSHandler func(ctx context.Context, msgType string, payload []byte) ([]byte, error)
 
+type wsResponse struct {
+	Code    int               `json:"code"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Data    []byte            `json:"data,omitempty"`
+}
+
 // RunWSClient maintains an outbound Feishu WebSocket long-connection without requiring a public IP.
 func RunWSClient(ctx context.Context, appID, appSecret string, handler WSHandler) error {
 	backoff := 2 * time.Second
@@ -313,31 +319,28 @@ func serveFeishuWS(ctx context.Context, wsURL string, serviceID int32, pingSec i
 		}
 		msgType := fr.Header("type")
 		go func(frame Frame) {
+			start := time.Now()
 			respData, herr := handler(ctx, msgType, frame.Payload)
 			code := 200
 			if herr != nil {
 				code = 500
 			}
-			ackBody, _ := json.Marshal(map[string]any{
-				"code": code,
-				"data": json.RawMessage(fallbackJSON(respData)),
-			})
+			bizRt := strconv.FormatInt(time.Since(start).Milliseconds(), 10)
+			resp := wsResponse{Code: code}
+			if len(respData) > 0 {
+				resp.Data = respData
+			}
+			ackBody, _ := json.Marshal(resp)
+			hdrs := append(append([]FrameHeader(nil), frame.Headers...), FrameHeader{Key: "biz_rt", Value: bizRt})
 			reply := Frame{
 				SeqID:   frame.SeqID,
 				LogID:   frame.LogID,
 				Service: frame.Service,
 				Method:  frame.Method,
-				Headers: append(frame.Headers, FrameHeader{Key: "biz_rt", Value: "5"}),
+				Headers: hdrs,
 				Payload: ackBody,
 			}
 			_ = sendFrame(reply)
 		}(fr)
 	}
-}
-
-func fallbackJSON(b []byte) string {
-	if len(b) == 0 {
-		return "{}"
-	}
-	return string(b)
 }

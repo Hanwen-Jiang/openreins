@@ -1,6 +1,7 @@
 package feishu
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +33,29 @@ func TestBuildCardV2WithApprovalButtons(t *testing.T) {
 	})
 	if card["schema"] != "2.0" {
 		t.Fatalf("expected schema 2.0, got %v", card["schema"])
+	}
+	raw, _ := json.Marshal(card)
+	if !strings.Contains(string(raw), `"behaviors"`) || !strings.Contains(string(raw), `"apr_123"`) {
+		t.Fatalf("expected schema 2.0 callback behaviors in card JSON, got %s", string(raw))
+	}
+
+	actionCard := BuildActionCardV2("Model Picker", "", "Choose", "", "blue", []ChoiceButton{{
+		Label: "#1 Hydrogen",
+		Type:  "primary",
+		Value: map[string]any{"action": "reins_select_model", "model": "gemini-4-hydrogen"},
+	}})
+	araw, _ := json.Marshal(actionCard)
+	if !strings.Contains(string(araw), `"behaviors"`) || !strings.Contains(string(araw), `"weighted"`) {
+		t.Fatalf("expected schema 2.0 weighted callback behaviors, got %s", string(araw))
+	}
+
+	emptyResp, err := json.Marshal(wsResponse{Code: 200})
+	if err != nil || string(emptyResp) != `{"code":200}` {
+		t.Fatalf("expected compact event ack {\"code\":200}, got %s err=%v", string(emptyResp), err)
+	}
+	cardResp, err := json.Marshal(wsResponse{Code: 200, Data: []byte(`{"toast":{"type":"success"}}`)})
+	if err != nil || !strings.Contains(string(cardResp), `"data":"`) {
+		t.Fatalf("expected base64 string data in wsResponse, got %s err=%v", string(cardResp), err)
 	}
 }
 

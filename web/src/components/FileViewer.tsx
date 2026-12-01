@@ -16,9 +16,23 @@ interface Props {
   file: ReadResult | null;
   errorMsg: string;
   onSaved: (updated: ReadResult) => void;
+  filesOpen?: boolean;
+  onToggleFiles?: () => void;
+  gitOpen?: boolean;
+  onToggleGit?: () => void;
 }
 
-export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSaved }) => {
+export const FileViewer: React.FC<Props> = ({
+  rpc,
+  rootId,
+  file,
+  errorMsg,
+  onSaved,
+  filesOpen = true,
+  onToggleFiles,
+  gitOpen = true,
+  onToggleGit,
+}) => {
   const [draft, setDraft] = useState("");
   const [viewMode, setViewMode] = useState<"primary" | "raw">("primary");
   const [saving, setSaving] = useState(false);
@@ -97,14 +111,34 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
 
   if (errorMsg) {
     return (
-      <div className="editor-pane" style={{ justifyContent: "center", alignItems: "center", padding: 24 }}>
-        <div className="card" style={{ maxWidth: 460, display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--err)", fontWeight: 600 }}>
-            <ShieldAlert size={18} />
-            Access Restricted
+      <div className="editor-pane">
+        {(onToggleFiles || onToggleGit) && (
+          <div className="pane-toolbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {onToggleFiles && (
+                <Button variant="ghost" size="sm" onClick={onToggleFiles}>
+                  {filesOpen ? "Hide Files" : "Show Files"}
+                </Button>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {onToggleGit && (
+                <Button variant="ghost" size="sm" onClick={onToggleGit}>
+                  {gitOpen ? "Hide Git" : "Show Git"}
+                </Button>
+              )}
+            </div>
           </div>
-          <div className="mono" style={{ fontSize: 12.5, color: "var(--text-2)" }}>
-            {errorMsg}
+        )}
+        <div style={{ flex: 1, display: "grid", placeItems: "center", padding: 24 }}>
+          <div className="card" style={{ maxWidth: 460, display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--err)", fontWeight: 600 }}>
+              <ShieldAlert size={18} />
+              Access Restricted
+            </div>
+            <div className="mono" style={{ fontSize: 12.5, color: "var(--text-2)" }}>
+              {errorMsg}
+            </div>
           </div>
         </div>
       </div>
@@ -113,12 +147,32 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
 
   if (!file) {
     return (
-      <div className="editor-pane" style={{ justifyContent: "center", alignItems: "center" }}>
-        <EmptyState
-          bare
-          title="Select a file to inspect"
-          text="Browse the workspace tree on the left or press ⌘K to jump directly to any file."
-        />
+      <div className="editor-pane">
+        {(onToggleFiles || onToggleGit) && (
+          <div className="pane-toolbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {onToggleFiles && (
+                <Button variant="ghost" size="sm" onClick={onToggleFiles}>
+                  {filesOpen ? "Hide Files" : "Show Files"}
+                </Button>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {onToggleGit && (
+                <Button variant="ghost" size="sm" onClick={onToggleGit}>
+                  {gitOpen ? "Hide Git" : "Show Git"}
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+        <div style={{ flex: 1, display: "grid", placeItems: "center" }}>
+          <EmptyState
+            bare
+            title="Select a file to inspect"
+            text="Browse the workspace tree on the left or press ⌘K to jump directly to any file."
+          />
+        </div>
       </div>
     );
   }
@@ -129,6 +183,11 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
     <div className="editor-pane">
       <div className="pane-toolbar">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          {onToggleFiles && (
+            <Button variant="ghost" size="sm" onClick={onToggleFiles} title={filesOpen ? "Hide files sidebar" : "Show files sidebar"}>
+              {filesOpen ? "Files ◀" : "Files ▶"}
+            </Button>
+          )}
           <span className="mono" style={{ fontSize: 12.5, fontWeight: 550, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {file.path}
           </span>
@@ -170,6 +229,11 @@ export const FileViewer: React.FC<Props> = ({ rpc, rootId, file, errorMsg, onSav
           <Button variant="secondary" size="sm" icon={<Download size={13} />} onClick={downloadFile}>
             Download
           </Button>
+          {onToggleGit && (
+            <Button variant="ghost" size="sm" onClick={onToggleGit} title={gitOpen ? "Hide git panel" : "Show git panel"}>
+              {gitOpen ? "Git ▶" : "Git ◀"}
+            </Button>
+          )}
         </div>
       </div>
 

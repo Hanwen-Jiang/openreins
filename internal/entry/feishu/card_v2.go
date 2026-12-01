@@ -56,13 +56,18 @@ func BuildActionCardV2(title, subtitle, bodyMD, footer, color string, buttons []
 				btnType = "default"
 			}
 			cols = append(cols, map[string]any{
-				"tag":   "column",
-				"width": "auto",
+				"tag":    "column",
+				"width":  "weighted",
+				"weight": 1,
 				"elements": []map[string]any{{
 					"tag":   "button",
 					"type":  btnType,
+					"width": "fill",
 					"text":  map[string]any{"tag": "plain_text", "content": btn.Label},
-					"value": btn.Value,
+					"behaviors": []map[string]any{{
+						"type":  "callback",
+						"value": btn.Value,
+					}},
 				}},
 			})
 		}
@@ -225,11 +230,14 @@ func BuildCardV2(title, subtitle, bodyMD, footer, color string, approval *Approv
 						"tag":  "button",
 						"type": "primary",
 						"text": map[string]any{"tag": "plain_text", "content": "Approve Tool"},
-						"value": map[string]any{
-							"action":      "reins_approve",
-							"approval_id": approval.ApprovalID,
-							"approved":    true,
-						},
+						"behaviors": []map[string]any{{
+							"type": "callback",
+							"value": map[string]any{
+								"action":      "reins_approve",
+								"approval_id": approval.ApprovalID,
+								"approved":    true,
+							},
+						}},
 					}},
 				},
 				{
@@ -239,11 +247,14 @@ func BuildCardV2(title, subtitle, bodyMD, footer, color string, approval *Approv
 						"tag":  "button",
 						"type": "danger",
 						"text": map[string]any{"tag": "plain_text", "content": "Deny"},
-						"value": map[string]any{
-							"action":      "reins_approve",
-							"approval_id": approval.ApprovalID,
-							"approved":    false,
-						},
+						"behaviors": []map[string]any{{
+							"type": "callback",
+							"value": map[string]any{
+								"action":      "reins_approve",
+								"approval_id": approval.ApprovalID,
+								"approved":    false,
+							},
+						}},
 					}},
 				},
 			},

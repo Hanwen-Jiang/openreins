@@ -7,6 +7,8 @@ import {
   LogOut,
   Menu,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Search,
   Sun,
@@ -24,6 +26,7 @@ import { EntryPointsView } from "./components/EntryPointsView";
 import { TerminalDrawer } from "./components/TerminalDrawer";
 import { Badge } from "./components/ui/badge-clean";
 import { Button } from "./components/ui/button-clean";
+import { SegmentedControl } from "./components/ui/segmented-control-clean";
 import { Tooltip } from "./components/ui/tooltip-clean";
 
 type TabKey = "workbench" | "harnesses" | "entries" | "roots";
@@ -34,11 +37,25 @@ export interface TelemetryPoint {
   vram: number;
 }
 
+const DEFAULT_SIDEBAR_W = 232;
+const MIN_SIDEBAR_W = 188;
+const MAX_SIDEBAR_W = 360;
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<"dark" | "light">(() => {
-    const saved = localStorage.getItem("reins_theme");
+    const saved = localStorage.getItem("reins_ui_theme");
     return saved === "dark" ? "dark" : "light";
   });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem("reins_sidebar_collapsed") === "1";
+  });
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const raw = Number(localStorage.getItem("reins_sidebar_w"));
+    if (Number.isFinite(raw) && raw >= MIN_SIDEBAR_W && raw <= MAX_SIDEBAR_W) return raw;
+    return DEFAULT_SIDEBAR_W;
+  });
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+
   const [authState, setAuthState] = useState<{
     checked: boolean;
     authenticated: boolean;
@@ -67,19 +84,50 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.classList.toggle("dark", theme === "dark");
-    localStorage.setItem("reins_theme", theme);
+    localStorage.setItem("reins_ui_theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("reins_sidebar_collapsed", sidebarCollapsed ? "1" : "0");
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    localStorage.setItem("reins_sidebar_w", String(sidebarWidth));
+  }, [sidebarWidth]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setSearchOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  const startSidebarResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (sidebarCollapsed) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    setResizingSidebar(true);
+
+    const onMove = (mv: PointerEvent) => {
+      const next = Math.min(MAX_SIDEBAR_W, Math.max(MIN_SIDEBAR_W, Math.round(startW + (mv.clientX - startX))));
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      setResizingSidebar(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
 
   const pushTelemetryPoint = (snap: TelemetrySnapshot) => {
     setTelemetry(snap);
@@ -214,13 +262,23 @@ export const App: React.FC = () => {
     setMobileNavOpen(false);
   };
 
+  const navItems: { id: TabKey; label: string; icon: React.ReactNode }[] = [
+    { id: "harnesses", label: "AI Harnesses", icon: <Bot size={15} /> },
+    { id: "workbench", label: "Files & Git", icon: <FolderGit2 size={15} /> },
+    { id: "entries", label: "Entry Points", icon: <Webhook size={15} /> },
+    { id: "roots", label: "Host & Roots", icon: <HardDrive size={15} /> },
+  ];
+
   return (
     <div className="app-shell">
       <div
         className={`sidebar-backdrop ${mobileNavOpen ? "open" : ""}`}
         onClick={() => setMobileNavOpen(false)}
       />
-      <aside className={`sidebar ${mobileNavOpen ? "mobile-open" : ""}`}>
+      <aside
+        className={`sidebar ${sidebarCollapsed ? "collapsed" : ""} ${resizingSidebar ? "resizing" : ""} ${mobileNavOpen ? "mobile-open" : ""}`}
+        style={sidebarCollapsed ? undefined : { width: sidebarWidth, minWidth: MIN_SIDEBAR_W }}
+      >
         <div className="sidebar-brand">
           <div className="brand-mark">
             <span
@@ -234,31 +292,47 @@ export const App: React.FC = () => {
                 placeItems: "center",
                 fontWeight: 750,
                 fontSize: 13,
+                flexShrink: 0,
               }}
             >
               R
             </span>
-            OpenReins
+            {!sidebarCollapsed && <span>OpenReins</span>}
           </div>
-          <Badge tone="neutral">v1</Badge>
+          {!sidebarCollapsed && (
+            <Tooltip content="Collapse sidebar" shortcut="⌘B" side="right">
+              <button
+                type="button"
+                className="btn ghost icon-only"
+                style={{ width: 26, height: 26 }}
+                onClick={() => setSidebarCollapsed(true)}
+                aria-label="Collapse sidebar"
+              >
+                <PanelLeftClose size={15} />
+              </button>
+            </Tooltip>
+          )}
         </div>
 
-        <div className="sidebar-section-label">
-          <span>Workstations</span>
-          <Tooltip content="Pair Workstation" side="right">
-            <button
-              className="btn ghost icon-only"
-              style={{ width: 22, height: 22 }}
-              onClick={() => setPairOpen(true)}
-              aria-label="Pair Device"
-            >
-              <Plus size={14} />
-            </button>
-          </Tooltip>
-        </div>
+        {!sidebarCollapsed && (
+          <div className="sidebar-section-label">
+            <span>Workstations</span>
+            <Tooltip content="Pair Workstation" side="right">
+              <button
+                type="button"
+                className="btn ghost icon-only"
+                style={{ width: 22, height: 22 }}
+                onClick={() => setPairOpen(true)}
+                aria-label="Pair Device"
+              >
+                <Plus size={14} />
+              </button>
+            </Tooltip>
+          </div>
+        )}
 
         <div className="host-list">
-          {hosts.length === 0 && (
+          {!sidebarCollapsed && hosts.length === 0 && (
             <Button
               variant="primary"
               size="sm"
@@ -269,86 +343,143 @@ export const App: React.FC = () => {
               Pair First Device
             </Button>
           )}
-          {hosts.map((h) => (
-            <button
-              key={h.id}
-              className={`host-item ${h.id === activeHostId ? "active" : ""}`}
-              onClick={() => {
-                setActiveHostId(h.id);
-                setMobileNavOpen(false);
-              }}
-            >
-              <div className="host-row">
-                <span className={`status-dot ${h.online ? "online" : ""}`} />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{h.name}</span>
-              </div>
-              <div className="scope-chips">
-                {(h.scopes || []).map((s) => (
-                  <span key={s.name} className="mono" style={{ fontSize: 10.5, color: "var(--muted)" }}>
-                    {s.name}
-                  </span>
-                ))}
-              </div>
-            </button>
-          ))}
+          {hosts.map((h) =>
+            sidebarCollapsed ? (
+              <Tooltip key={h.id} content={`${h.name} (${h.online ? "online" : "offline"})`} side="right">
+                <button
+                  type="button"
+                  className={`host-item ${h.id === activeHostId ? "active" : ""}`}
+                  style={{ position: "relative" }}
+                  aria-label={h.name}
+                  onClick={() => {
+                    setActiveHostId(h.id);
+                    setMobileNavOpen(false);
+                  }}
+                >
+                  <span style={{ fontWeight: 650, fontSize: 12.5 }}>{(h.name || "H").slice(0, 1).toUpperCase()}</span>
+                  <span
+                    className={`status-dot ${h.online ? "online" : ""}`}
+                    style={{ position: "absolute", right: 5, bottom: 5, width: 6, height: 6 }}
+                  />
+                </button>
+              </Tooltip>
+            ) : (
+              <button
+                type="button"
+                key={h.id}
+                className={`host-item ${h.id === activeHostId ? "active" : ""}`}
+                onClick={() => {
+                  setActiveHostId(h.id);
+                  setMobileNavOpen(false);
+                }}
+              >
+                <div className="host-row">
+                  <span className={`status-dot ${h.online ? "online" : ""}`} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{h.name}</span>
+                </div>
+                <div className="scope-chips">
+                  {(h.scopes || []).map((s) => (
+                    <span key={s.name} className="mono" style={{ fontSize: 10.5, color: "var(--muted)" }}>
+                      {s.name}
+                    </span>
+                  ))}
+                </div>
+              </button>
+            )
+          )}
         </div>
 
-        <div className="sidebar-section-label">Workspace</div>
+        {!sidebarCollapsed && <div className="sidebar-section-label">Workspace</div>}
         <nav className="nav-list">
-          <button className={`nav-item ${activeTab === "harnesses" ? "active" : ""}`} onClick={() => pickTab("harnesses")}>
-            <Bot size={15} /> AI Harnesses
-          </button>
-          <button className={`nav-item ${activeTab === "workbench" ? "active" : ""}`} onClick={() => pickTab("workbench")}>
-            <FolderGit2 size={15} /> Files &amp; Git
-          </button>
-          <button className={`nav-item ${activeTab === "entries" ? "active" : ""}`} onClick={() => pickTab("entries")}>
-            <Webhook size={15} /> Entry Points
-          </button>
-          <button className={`nav-item ${activeTab === "roots" ? "active" : ""}`} onClick={() => pickTab("roots")}>
-            <HardDrive size={15} /> Host &amp; Roots
-          </button>
+          {navItems.map((item) =>
+            sidebarCollapsed ? (
+              <Tooltip key={item.id} content={item.label} side="right">
+                <button
+                  type="button"
+                  className={`nav-item ${activeTab === item.id ? "active" : ""}`}
+                  aria-label={item.label}
+                  onClick={() => pickTab(item.id)}
+                >
+                  {item.icon}
+                </button>
+              </Tooltip>
+            ) : (
+              <button
+                type="button"
+                key={item.id}
+                className={`nav-item ${activeTab === item.id ? "active" : ""}`}
+                onClick={() => pickTab(item.id)}
+              >
+                {item.icon} {item.label}
+              </button>
+            )
+          )}
         </nav>
 
         <div className="sidebar-footer">
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 12.5, fontWeight: 550, overflow: "hidden", textOverflow: "ellipsis" }}>
-              {authState.userName}
+          {!sidebarCollapsed && (
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 550, overflow: "hidden", textOverflow: "ellipsis" }}>
+                {authState.userName}
+              </div>
+              <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                {authState.localMode ? "Local Mode" : "Cloud Hub"}
+              </div>
             </div>
-            <div style={{ fontSize: 11, color: "var(--muted)" }}>
-              {authState.localMode ? "Local Mode" : "Cloud Hub"}
-            </div>
-          </div>
+          )}
           <div style={{ display: "flex", gap: 4 }}>
-            <Tooltip content={theme === "dark" ? "Light theme" : "Dark theme"} side="top">
-              <button
-                className="btn ghost icon-only"
-                onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-                aria-label="Toggle theme"
-              >
-                {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-              </button>
-            </Tooltip>
             {!authState.localMode && (
-              <Tooltip content="Sign out" side="top">
-                <button className="btn ghost icon-only" onClick={logout} aria-label="Sign out">
+              <Tooltip content="Sign out" side={sidebarCollapsed ? "right" : "top"}>
+                <button
+                  type="button"
+                  className="btn ghost icon-only"
+                  onClick={logout}
+                  aria-label="Sign out"
+                >
                   <LogOut size={15} />
                 </button>
               </Tooltip>
             )}
           </div>
         </div>
+
+        {!sidebarCollapsed && (
+          <div
+            className="sidebar-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize navigation sidebar"
+            title="Drag to resize · Double-click to reset"
+            onPointerDown={startSidebarResize}
+            onDoubleClick={() => setSidebarWidth(DEFAULT_SIDEBAR_W)}
+          />
+        )}
       </aside>
 
       <div className="main-area">
         <header className="topbar">
           <div className="topbar-left">
             <button
+              type="button"
               className="btn ghost icon-only mobile-only"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation"
             >
               <Menu size={16} />
             </button>
+            {sidebarCollapsed && (
+              <Tooltip content="Expand sidebar" shortcut="⌘B" side="bottom">
+                <button
+                  type="button"
+                  className="btn ghost icon-only"
+                  style={{ width: 28, height: 28 }}
+                  onClick={() => setSidebarCollapsed(false)}
+                  aria-label="Expand sidebar"
+                >
+                  <PanelLeftOpen size={15} />
+                </button>
+              </Tooltip>
+            )}
             <span style={{ fontWeight: 600, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {activeHost?.name || "No Host Selected"}
             </span>
@@ -379,6 +510,16 @@ export const App: React.FC = () => {
                 )}
               </div>
             )}
+            <SegmentedControl
+              size="sm"
+              aria-label="Color theme"
+              value={theme}
+              onChange={(v) => setTheme(v)}
+              options={[
+                { value: "light", label: "Light", icon: <Sun size={12} /> },
+                { value: "dark", label: "Dark", icon: <Moon size={12} /> },
+              ]}
+            />
             <Tooltip content="Command Menu" shortcut="⌘K">
               <Button variant="secondary" size="sm" icon={<Search size={13} />} onClick={() => setSearchOpen(true)}>
                 <span className="mono" style={{ fontSize: 11 }}>⌘K</span>
@@ -419,6 +560,7 @@ export const App: React.FC = () => {
             allowPTY={hostInfo?.allow_pty ?? true}
             scopes={hostInfo?.scopes || []}
             activeRootId={activeRootId}
+            theme={theme}
           />
         </div>
       </div>

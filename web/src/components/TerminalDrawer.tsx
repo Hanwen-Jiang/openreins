@@ -17,9 +17,23 @@ interface Props {
   allowPTY: boolean;
   scopes: ScopeInfo[];
   activeRootId: string;
+  theme?: "dark" | "light";
 }
 
-export const TerminalDrawer: React.FC<Props> = ({ rpc, allowPTY, scopes, activeRootId }) => {
+const DARK_TERM_THEME = {
+  background: "#0f1116",
+  foreground: "#eceef2",
+  cursor: "#d97757",
+};
+
+const LIGHT_TERM_THEME = {
+  background: "#fafafa",
+  foreground: "#18181b",
+  cursor: "#c96442",
+  selectionBackground: "rgba(201, 100, 66, 0.18)",
+};
+
+export const TerminalDrawer: React.FC<Props> = ({ rpc, allowPTY, scopes, activeRootId, theme = "light" }) => {
   const [open, setOpen] = useState(false);
   const [tabs, setTabs] = useState<TermTab[]>([]);
   const [activeId, setActiveId] = useState<string>("");
@@ -48,6 +62,13 @@ export const TerminalDrawer: React.FC<Props> = ({ rpc, allowPTY, scopes, activeR
       }
     });
   }, [rpc]);
+
+  useEffect(() => {
+    const nextTheme = theme === "light" ? LIGHT_TERM_THEME : DARK_TERM_THEME;
+    termsRef.current.forEach(({ term }) => {
+      term.options.theme = nextTheme;
+    });
+  }, [theme]);
 
   useEffect(() => {
     if (!open || !activeId || !bodyRef.current) return;
@@ -86,11 +107,7 @@ export const TerminalDrawer: React.FC<Props> = ({ rpc, allowPTY, scopes, activeR
         fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, monospace',
         fontSize: 12.5,
         cursorBlink: true,
-        theme: {
-          background: "#0d0e11",
-          foreground: "#eceef2",
-          cursor: "#d97757",
-        },
+        theme: theme === "light" ? LIGHT_TERM_THEME : DARK_TERM_THEME,
       });
       const fit = new FitAddon();
       term.loadAddon(fit);
@@ -174,7 +191,10 @@ export const TerminalDrawer: React.FC<Props> = ({ rpc, allowPTY, scopes, activeR
       </div>
 
       {open && (
-        <div className="terminal-body">
+        <div
+          className="terminal-body"
+          style={{ background: theme === "light" ? "#fafafa" : "#0f1116" }}
+        >
           {err ? (
             <div style={{ padding: 12, color: "var(--err)", fontSize: 12.5 }}>{err}</div>
           ) : tabs.length === 0 ? (

@@ -1,0 +1,144 @@
+export interface ScopeInfo {
+  name: string;
+  os: string;
+  shell: string;
+  home_dir: string;
+  distro?: string;
+  available: boolean;
+  display_name: string;
+}
+
+export interface WorkspaceRoot {
+  id: string;
+  name: string;
+  path: string;
+  scope: string;
+  mode: "rw" | "ro";
+  allow_sensitive?: boolean;
+  alt_path?: string;
+  exists: boolean;
+}
+
+export interface HostInfo {
+  host_id: string;
+  name: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  version: string;
+  allow_pty: boolean;
+  scopes: ScopeInfo[];
+  roots: WorkspaceRoot[];
+  started_at: string;
+}
+
+export interface HostSummary {
+  id: string;
+  name: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  scopes: ScopeInfo[];
+  online: boolean;
+  last_seen_at: number;
+  host_info?: HostInfo | null;
+}
+
+export interface GPUStats {
+  name: string;
+  vram_used_mb: number;
+  vram_total_mb: number;
+  util_pct: number;
+  temp_c: number;
+}
+
+export interface GPUProcess {
+  pid: number;
+  used_mb: number;
+  process: string;
+}
+
+export interface TelemetrySnapshot {
+  cpu_pct: number;
+  mem_used_mb: number;
+  mem_total_mb: number;
+  load_1?: number;
+  uptime_sec?: number;
+  gpus: GPUStats[];
+  compute_apps: GPUProcess[];
+  timestamp: number;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  mtime: number;
+  ext?: string;
+  sensitive?: boolean;
+}
+
+export interface SearchHit {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface ReadResult {
+  path: string;
+  name: string;
+  kind: "code" | "markdown" | "json" | "csv" | "image" | "pdf" | "binary" | "too_large";
+  language?: string;
+  mime_type: string;
+  size: number;
+  mtime: number;
+  sha256: string;
+  encoding: "utf8" | "base64" | "none";
+  content?: string;
+  line_count?: number;
+  writable: boolean;
+}
+
+export interface GitFileChange {
+  path: string;
+  status: string;
+  staged: boolean;
+  added: number;
+  deleted: number;
+}
+
+export interface GitStatus {
+  is_repo: boolean;
+  repo_root?: string;
+  branch: string;
+  head: string;
+  upstream?: string;
+  ahead: number;
+  behind: number;
+  staged: GitFileChange[];
+  unstaged: GitFileChange[];
+  untracked: GitFileChange[];
+  writable: boolean;
+}
+
+export interface HarnessScopeStatus {
+  scope: string;
+  installed: boolean;
+  running?: boolean;
+  binary_path?: string;
+  version?: string;
+  session_count: number;
+  note?: string;
+}
+
+export interface HarnessProbe {
+  id: string;
+  name: string;
+  tier: number;
+  installed: boolean;
+  running: boolean;
+  scopes: HarnessScopeStatus[];
+  capabilities: string[];
+}

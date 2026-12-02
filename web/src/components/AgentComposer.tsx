@@ -32,6 +32,7 @@ import type {
   WorkspaceRoot,
 } from "../types";
 import { HarnessModelPicker, resolveValidEffort } from "./HarnessModelPicker";
+import { FloatingPopover } from "./FloatingPopover";
 import { Badge } from "./ui/badge-clean";
 import { Tooltip } from "./ui/tooltip-clean";
 
@@ -47,6 +48,7 @@ interface Props {
   selectedSession: SessionSummary | null;
   isRunning: boolean;
   submitting: boolean;
+  popoverSide?: "top" | "bottom";
   prefillPrompt?: { id: number; text: string } | null;
   onChangeHarness: (h: string) => void;
   onChangeScope: (s: string) => void;
@@ -100,6 +102,7 @@ export const AgentComposer: React.FC<Props> = ({
   selectedSession,
   isRunning,
   submitting,
+  popoverSide = "top",
   prefillPrompt,
   onChangeHarness,
   onChangeScope,
@@ -138,6 +141,13 @@ export const AgentComposer: React.FC<Props> = ({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const ctxBtnRef = useRef<HTMLButtonElement | null>(null);
+  const agentBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pipeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const permBtnRef = useRef<HTMLButtonElement | null>(null);
+  const folderItemRef = useRef<HTMLDivElement | null>(null);
+  const mentionsItemRef = useRef<HTMLDivElement | null>(null);
+  const actionsItemRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const firstId = flatModels[0]?.id ?? "";
@@ -164,10 +174,17 @@ export const AgentComposer: React.FC<Props> = ({
   useEffect(() => {
     if (!openMenu) return;
     const onDocDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpenMenu(null);
-        setCtxFlyout(null);
+      const target = e.target as Element | null;
+      const activeAnchor =
+        openMenu === "context" ? ctxBtnRef.current :
+        openMenu === "agent" ? agentBtnRef.current :
+        openMenu === "pipeline" ? pipeBtnRef.current :
+        openMenu === "perm" ? permBtnRef.current : null;
+      if (activeAnchor?.contains(target) || target?.closest?.('[data-reins-owner="composer"]')) {
+        return;
       }
+      setOpenMenu(null);
+      setCtxFlyout(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -363,6 +380,7 @@ export const AgentComposer: React.FC<Props> = ({
             <div className="ag-anchor">
               <Tooltip content="Add context, folder, @mention or /action" side="top">
                 <button
+                  ref={ctxBtnRef}
                   type="button"
                   className="ag-plus-btn"
                   aria-label="Add context"
@@ -377,7 +395,14 @@ export const AgentComposer: React.FC<Props> = ({
               </Tooltip>
 
               {openMenu === "context" && (
-                <div className="ag-popover" style={{ minWidth: 215 }}>
+                <FloatingPopover
+                  anchorRef={ctxBtnRef}
+                  owner="composer"
+                  preferSide={popoverSide}
+                  align="start"
+                  className="ag-popover"
+                  style={{ minWidth: 215 }}
+                >
                   <div className="ag-menu-header">Add Context</div>
                   <button
                     type="button"
@@ -394,7 +419,7 @@ export const AgentComposer: React.FC<Props> = ({
                     </span>
                   </button>
 
-                  <div className="ag-menu-item-wrap" onMouseEnter={() => setCtxFlyout("folder")}>
+                  <div ref={folderItemRef} className="ag-menu-item-wrap" onMouseEnter={() => setCtxFlyout("folder")}>
                     <button
                       type="button"
                       className={`ag-menu-row ${ctxFlyout === "folder" ? "active-hover" : ""}`}
@@ -408,7 +433,13 @@ export const AgentComposer: React.FC<Props> = ({
                     </button>
 
                     {ctxFlyout === "folder" && (
-                      <div className="ag-flyout" style={{ minWidth: 245 }}>
+                      <FloatingPopover
+                        anchorRef={folderItemRef}
+                        owner="composer"
+                        preferSide="right"
+                        className="ag-flyout"
+                        style={{ minWidth: 245 }}
+                      >
                         <div className="ag-menu-header">Workspace Root</div>
                         {roots.map((r) => (
                           <button
@@ -450,11 +481,11 @@ export const AgentComposer: React.FC<Props> = ({
                             </button>
                           );
                         })}
-                      </div>
+                      </FloatingPopover>
                     )}
                   </div>
 
-                  <div className="ag-menu-item-wrap" onMouseEnter={() => setCtxFlyout("mentions")}>
+                  <div ref={mentionsItemRef} className="ag-menu-item-wrap" onMouseEnter={() => setCtxFlyout("mentions")}>
                     <button
                       type="button"
                       className={`ag-menu-row ${ctxFlyout === "mentions" ? "active-hover" : ""}`}
@@ -468,7 +499,13 @@ export const AgentComposer: React.FC<Props> = ({
                     </button>
 
                     {ctxFlyout === "mentions" && (
-                      <div className="ag-flyout" style={{ minWidth: 270, maxHeight: 280, overflowY: "auto" }}>
+                      <FloatingPopover
+                        anchorRef={mentionsItemRef}
+                        owner="composer"
+                        preferSide="right"
+                        className="ag-flyout"
+                        style={{ minWidth: 270, maxHeight: 280, overflowY: "auto" }}
+                      >
                         <div style={{ padding: "2px 4px 6px" }}>
                           <input
                             className="input mono"
@@ -497,12 +534,12 @@ export const AgentComposer: React.FC<Props> = ({
                             </button>
                           ))
                         )}
-                      </div>
+                      </FloatingPopover>
                     )}
                   </div>
 
                   {catalog.actions.length > 0 && (
-                    <div className="ag-menu-item-wrap" onMouseEnter={() => setCtxFlyout("actions")}>
+                    <div ref={actionsItemRef} className="ag-menu-item-wrap" onMouseEnter={() => setCtxFlyout("actions")}>
                       <button
                         type="button"
                         className={`ag-menu-row ${ctxFlyout === "actions" ? "active-hover" : ""}`}
@@ -516,7 +553,13 @@ export const AgentComposer: React.FC<Props> = ({
                       </button>
 
                       {ctxFlyout === "actions" && (
-                        <div className="ag-flyout" style={{ minWidth: 260 }}>
+                        <FloatingPopover
+                          anchorRef={actionsItemRef}
+                          owner="composer"
+                          preferSide="right"
+                          className="ag-flyout"
+                          style={{ minWidth: 260 }}
+                        >
                           <div className="ag-menu-header">
                             {HARNESS_DISPLAY[harness] || harness} Actions
                           </div>
@@ -543,17 +586,18 @@ export const AgentComposer: React.FC<Props> = ({
                               </div>
                             </button>
                           ))}
-                        </div>
+                        </FloatingPopover>
                       )}
                     </div>
                   )}
-                </div>
+                </FloatingPopover>
               )}
             </div>
 
             {/* Harness Selector */}
             <div className="ag-anchor">
               <button
+                ref={agentBtnRef}
                 type="button"
                 className="ag-ghost-trigger"
                 aria-expanded={openMenu === "agent"}
@@ -571,7 +615,14 @@ export const AgentComposer: React.FC<Props> = ({
               </button>
 
               {openMenu === "agent" && (
-                <div className="ag-popover" style={{ minWidth: 250 }}>
+                <FloatingPopover
+                  anchorRef={agentBtnRef}
+                  owner="composer"
+                  preferSide={popoverSide}
+                  align="start"
+                  className="ag-popover"
+                  style={{ minWidth: 250 }}
+                >
                   <div className="ag-menu-header">Agent Harness</div>
                   {(probes.length > 0
                     ? probes
@@ -601,7 +652,7 @@ export const AgentComposer: React.FC<Props> = ({
                       {p.id === harness && <Check size={13} />}
                     </button>
                   ))}
-                </div>
+                </FloatingPopover>
               )}
             </div>
 
@@ -611,6 +662,13 @@ export const AgentComposer: React.FC<Props> = ({
                 models={catalog.models}
                 value={model}
                 effort={effort}
+                preferPopoverSide={popoverSide}
+                onOpenChange={(isOpen) => {
+                  if (isOpen) {
+                    setOpenMenu(null);
+                    setCtxFlyout(null);
+                  }
+                }}
                 onChangeModel={(nextId, nextEffort) => {
                   setModel(nextId);
                   setEffort(nextEffort);
@@ -623,6 +681,7 @@ export const AgentComposer: React.FC<Props> = ({
             {/* Cross-Harness Write → Review Pipeline Toggle */}
             <div className="ag-anchor">
               <button
+                ref={pipeBtnRef}
                 type="button"
                 className="ag-ghost-trigger"
                 aria-expanded={openMenu === "pipeline"}
@@ -644,7 +703,14 @@ export const AgentComposer: React.FC<Props> = ({
               </button>
 
               {openMenu === "pipeline" && (
-                <div className="ag-popover" style={{ minWidth: 270 }}>
+                <FloatingPopover
+                  anchorRef={pipeBtnRef}
+                  owner="composer"
+                  preferSide={popoverSide}
+                  align="start"
+                  className="ag-popover"
+                  style={{ minWidth: 270 }}
+                >
                   <div className="ag-menu-header">Cross-Harness Pipeline</div>
                   <button
                     type="button"
@@ -676,7 +742,7 @@ export const AgentComposer: React.FC<Props> = ({
                         {autoReview && reviewerHarness === revId && <Check size={13} />}
                       </button>
                     ))}
-                </div>
+                </FloatingPopover>
               )}
             </div>
           </div>
@@ -685,6 +751,7 @@ export const AgentComposer: React.FC<Props> = ({
             {/* Local Permissions */}
             <div className="ag-anchor">
               <button
+                ref={permBtnRef}
                 type="button"
                 className="ag-perm-btn"
                 aria-expanded={openMenu === "perm"}
@@ -696,7 +763,14 @@ export const AgentComposer: React.FC<Props> = ({
               </button>
 
               {openMenu === "perm" && (
-                <div className="ag-popover right" style={{ width: 296 }}>
+                <FloatingPopover
+                  anchorRef={permBtnRef}
+                  owner="composer"
+                  preferSide={popoverSide}
+                  align="end"
+                  className="ag-popover right"
+                  style={{ width: 296 }}
+                >
                   <div className="ag-menu-header">Local Permissions</div>
                   {catalog.permissions.map((p) => {
                     const active = p.id === permMode;
@@ -726,7 +800,7 @@ export const AgentComposer: React.FC<Props> = ({
                       </button>
                     );
                   })}
-                </div>
+                </FloatingPopover>
               )}
             </div>
 

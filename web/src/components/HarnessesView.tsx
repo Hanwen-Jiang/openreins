@@ -141,6 +141,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
                 selectedSession={selectedSession}
                 isRunning={isActiveRunning}
                 submitting={submitting}
+                popoverSide="bottom"
                 prefillPrompt={effectivePrefill}
                 onChangeHarness={changeHarness}
                 onChangeScope={setScope}
@@ -168,10 +169,14 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
 
             {/* Compact affectUI Harness Selector Cards */}
             {!probesLoading && installedProbes.length > 0 && (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))", gap: 10 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(185px, 1fr))", gap: 10 }}>
                 {installedProbes.map((h) => {
                   const selected = harness === h.id;
                   const cat = catalogs.find((c) => c.harness === h.id);
+                  const defLabel =
+                    cat?.models.find((m) => m.id === cat.default_model)?.label ||
+                    cat?.default_model ||
+                    h.scopes.map((s) => s.scope).join(" · ");
                   return (
                     <Card
                       key={h.id}
@@ -186,7 +191,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
                             {HARNESS_LABELS[h.id] || h.name}
                           </button>
                         }
-                        description={cat?.default_model || `${h.scopes.map((s) => s.scope).join(" · ")}`}
+                        description={defLabel}
                         action={
                           h.running ? (
                             <Badge tone="info" live>Live</Badge>

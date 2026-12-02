@@ -11,11 +11,14 @@ import {
   Zap,
 } from "lucide-react";
 import type { ModelOption } from "../types";
+import { FloatingPopover } from "./FloatingPopover";
 
 export interface HarnessModelPickerProps {
   models: ModelOption[];
   value: string;
   effort: string;
+  preferPopoverSide?: "top" | "bottom";
+  onOpenChange?: (open: boolean) => void;
   onChangeModel: (modelId: string, nextValidEffort: string) => void;
   onChangeEffort: (effort: string) => void;
   onRefreshModels?: () => Promise<void> | void;
@@ -169,6 +172,8 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
   models,
   value,
   effort,
+  preferPopoverSide = "top",
+  onOpenChange,
   onChangeModel,
   onChangeEffort,
   onRefreshModels,
@@ -195,6 +200,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const effortBtnRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const trimmedQuery = query.trim();
@@ -211,6 +217,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
   );
 
   useEffect(() => {
+    onOpenChange?.(openPanel !== null);
     if (!openPanel) {
       setQuery("");
       return;
@@ -219,9 +226,11 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
       requestAnimationFrame(() => searchInputRef.current?.focus());
     }
     const onDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpenPanel(null);
+      const target = e.target as Element | null;
+      if (wrapRef.current?.contains(target) || target?.closest?.('[data-reins-owner="model-picker"]')) {
+        return;
       }
+      setOpenPanel(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -286,6 +295,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           <>
             <span className="hmp-divider" aria-hidden="true" />
             <button
+              ref={effortBtnRef}
               type="button"
               className="hmp-seg hmp-seg-effort"
               aria-expanded={openPanel === "effort"}
@@ -303,10 +313,14 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
 
       {/* Model Catalog Popover */}
       {openPanel === "model" && (
-        <div
+        <FloatingPopover
+          anchorRef={wrapRef}
+          owner="model-picker"
+          preferSide={preferPopoverSide}
+          align="start"
           className="hmp-popover hmp-popover-models"
           role="listbox"
-          aria-label="Select model"
+          ariaLabel="Select model"
           onMouseLeave={() => setHoveredId(null)}
         >
           <div className="hmp-search-bar">
@@ -480,12 +494,20 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
               </div>
             )}
           </div>
-        </div>
+        </FloatingPopover>
       )}
 
       {/* Quick Effort Popover (strictly shows selectedModel.efforts) */}
       {openPanel === "effort" && selectedEfforts.length > 0 && (
-        <div className="hmp-popover hmp-popover-effort" role="listbox" aria-label="Select thinking effort">
+        <FloatingPopover
+          anchorRef={effortBtnRef}
+          owner="model-picker"
+          preferSide={preferPopoverSide}
+          align="start"
+          className="hmp-popover hmp-popover-effort"
+          role="listbox"
+          ariaLabel="Select thinking effort"
+        >
           <div className="hmp-cat-header">
             {selectedModel.label} · Reasoning Effort
           </div>
@@ -515,7 +537,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
               </button>
             );
           })}
-        </div>
+        </FloatingPopover>
       )}
 
       <style>{`
@@ -603,19 +625,17 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           flex-shrink: 0;
         }
         .hmp-popover {
-          position: absolute;
-          bottom: calc(100% + 8px);
-          left: 0;
           background: var(--surface);
           border: 1px solid var(--line-strong);
           border-radius: 14px;
           box-shadow: var(--shadow-popover);
-          z-index: 80;
           overflow: hidden;
         }
         .hmp-popover-models {
           width: 420px;
           max-width: calc(100vw - 24px);
+          display: flex;
+          flex-direction: column;
         }
         .hmp-search-bar {
           display: flex;
@@ -624,6 +644,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           padding: 8px 10px;
           border-bottom: 1px solid var(--line);
           background: var(--surface-2);
+          flex-shrink: 0;
         }
         .hmp-search-ico {
           color: var(--muted);
@@ -676,9 +697,12 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           display: flex;
           flex-direction: column;
           gap: 2px;
+          overflow-y: auto;
         }
         .hmp-list {
-          max-height: 360px;
+          flex: 1;
+          min-height: 0;
+          max-height: 340px;
           overflow-y: auto;
           padding: 6px;
           display: flex;
@@ -833,6 +857,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           border-top: 1px solid var(--line);
           background: var(--surface-2);
           padding: 8px 10px;
+          flex-shrink: 0;
         }
         .hmp-footer-efforts {
           display: flex;

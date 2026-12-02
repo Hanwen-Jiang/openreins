@@ -1138,11 +1138,11 @@ textarea:focus-visible {
 
 .ag-composer-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 8px;
-  padding: 6px 10px 9px 12px;
+  gap: 6px;
+  padding: 6px 10px 9px 10px;
   overflow: visible;
 }
 
@@ -1150,18 +1150,21 @@ textarea:focus-visible {
 .ag-bar-right {
   display: flex;
   align-items: center;
-  gap: 4px;
   overflow: visible;
   min-width: 0;
 }
 
 .ag-bar-left {
-  flex-wrap: wrap;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  gap: 3px;
 }
 
 .ag-bar-right {
-  margin-left: auto;
+  flex: 0 0 auto;
   flex-shrink: 0;
+  gap: 5px;
+  margin-left: auto;
 }
 
 .ag-plus-btn {
@@ -1183,17 +1186,27 @@ textarea:focus-visible {
 
 .ag-ghost-trigger {
   height: 28px;
-  padding: 0 9px;
+  padding: 0 7px;
   border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-2);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   font-size: 12.5px;
   white-space: nowrap;
+  min-width: 0;
   max-width: 100%;
+}
+
+.ag-root-tag {
+  max-width: 68px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .ag-ghost-trigger:hover,
@@ -1224,8 +1237,8 @@ textarea:focus-visible {
 }
 
 .ag-send-btn {
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   border-radius: 999px;
   border: none;
   background: var(--primary-solid);
@@ -1253,7 +1266,14 @@ textarea:focus-visible {
 .ag-anchor {
   position: relative;
   display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
   overflow: visible;
+}
+
+.ag-anchor.ag-shrinkable {
+  min-width: 0;
+  flex-shrink: 1;
 }
 
 .ag-popover {
@@ -1439,8 +1459,18 @@ textarea:focus-visible {
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 760px) {
+  .ag-root-tag {
+    display: none;
+  }
+}
+
+@media (max-width: 600px) {
   .ag-composer-bar {
     flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .ag-bar-left {
+    display: contents;
   }
 }

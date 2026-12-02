@@ -544,6 +544,8 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
         .hmp-wrap {
           position: relative;
           display: inline-flex;
+          min-width: 0;
+          flex-shrink: 1;
           max-width: 100%;
         }
         .hmp-pill {
@@ -554,6 +556,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           border: 1px solid transparent;
           background: transparent;
           transition: background 140ms ease, border-color 140ms ease;
+          min-width: 0;
           max-width: 100%;
           overflow: hidden;
         }
@@ -573,7 +576,12 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           font-size: 12.5px;
           white-space: nowrap;
           cursor: pointer;
-          padding: 0 8px;
+          padding: 0 7px;
+          min-width: 0;
+        }
+        .hmp-seg:first-child {
+          flex-shrink: 1;
+          min-width: 0;
         }
         .hmp-seg:hover,
         .hmp-seg[aria-expanded="true"] {
@@ -594,7 +602,8 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           font-weight: 500;
           overflow: hidden;
           text-overflow: ellipsis;
-          max-width: 175px;
+          max-width: 150px;
+          min-width: 0;
         }
         .hmp-think-chip {
           font-size: 10.5px;
@@ -614,7 +623,8 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
         .hmp-seg-effort {
           font-size: 12px;
           font-weight: 550;
-          padding: 0 9px 0 7px;
+          flex-shrink: 0;
+          padding: 0 7px 0 6px;
         }
         .hmp-zap {
           color: var(--warn);

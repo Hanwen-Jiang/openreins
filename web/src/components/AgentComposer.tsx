@@ -81,6 +81,17 @@ const HARNESS_DISPLAY: Record<string, string> = {
   qoder: "Qoder",
 };
 
+const HARNESS_SHORT: Record<string, string> = {
+  antigravity: "AG",
+  "claude-code": "Claude",
+  codex: "Codex",
+  dsh: "DSH",
+  opencode: "OpenCode",
+  codebuddy: "WorkBuddy",
+  trae: "Trae",
+  qoder: "Qoder",
+};
+
 const FALLBACK_CATALOG: HarnessCatalog = {
   harness: "default",
   models: [{ id: "", label: "Default" }],
@@ -601,7 +612,7 @@ export const AgentComposer: React.FC<Props> = ({
             </div>
 
             {/* Harness Selector */}
-            <div className="ag-anchor">
+            <div className="ag-anchor ag-shrinkable">
               <button
                 ref={agentBtnRef}
                 type="button"
@@ -611,13 +622,15 @@ export const AgentComposer: React.FC<Props> = ({
                 title={`Harness: ${HARNESS_DISPLAY[harness] || harness} · [${scope}] · ${activeRoot?.name || "root"}`}
               >
                 <Bot size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                <span style={{ fontWeight: 550 }}>{HARNESS_DISPLAY[harness] || harness}</span>
+                <span style={{ fontWeight: 550, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {HARNESS_DISPLAY[harness] || harness}
+                </span>
                 {activeRoot && (
-                  <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
+                  <span className="ag-root-tag mono">
                     {activeRoot.name}
                   </span>
                 )}
-                <ChevronDown size={12} style={{ color: "var(--muted)" }} />
+                <ChevronDown size={12} style={{ color: "var(--muted)", flexShrink: 0 }} />
               </button>
 
               {openMenu === "agent" && (
@@ -720,7 +733,7 @@ export const AgentComposer: React.FC<Props> = ({
                 title="Cross-Harness Two-Stage Pipeline: Write → Auto Review"
               >
                 <GitCompare size={13} style={{ flexShrink: 0 }} />
-                <span>{autoReview ? `→ ${HARNESS_DISPLAY[reviewerHarness] || reviewerHarness}` : "Auto-Review"}</span>
+                <span>{autoReview ? `→ ${HARNESS_SHORT[reviewerHarness] || reviewerHarness}` : "Review"}</span>
                 <ChevronDown size={11} style={{ color: "var(--muted)" }} />
               </button>
 

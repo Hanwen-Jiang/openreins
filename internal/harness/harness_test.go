@@ -765,8 +765,8 @@ func TestQuotaRolloutAndTelemetry(t *testing.T) {
 	agPath := filepath.Join(tmp, "transcript.jsonl")
 	agLines := []string{
 		`{"type":"PLANNER_RESPONSE","created_at":"` + now.Add(-36*time.Hour).Format(time.RFC3339) + `","input_tokens":5000,"output_tokens":100,"cache_read_tokens":0}`,
-		`{"type":"PLANNER_RESPONSE","created_at":"` + now.Add(-15*time.Second).Format(time.RFC3339) + `","input_tokens":1000,"output_tokens":200,"cache_read_tokens":500}`,
-		`{"type":"PLANNER_RESPONSE","created_at":"` + now.Add(-5*time.Second).Format(time.RFC3339) + `","input_tokens":1500,"output_tokens":400,"cache_read_tokens":1000}`,
+		`{"type":"PLANNER_RESPONSE","created_at":"` + now.Add(-15*time.Second).Format(time.RFC3339) + `","input_tokens":1000,"output_tokens":400,"cache_read_tokens":500}`,
+		`{"type":"PLANNER_RESPONSE","created_at":"` + now.Add(-5*time.Second).Format(time.RFC3339) + `","input_tokens":1500,"output_tokens":200,"cache_read_tokens":1000}`,
 	}
 	if err := os.WriteFile(agPath, []byte(strings.Join(agLines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -775,8 +775,8 @@ func TestQuotaRolloutAndTelemetry(t *testing.T) {
 	if agStats.tokens5h != 3100 || agStats.tokens7d != 8200 {
 		t.Fatalf("expected ag tokens 5h=3100 7d=8200, got %+v", agStats)
 	}
-	if agStats.ctxUsed != 2900 {
-		t.Fatalf("expected ag ctxUsed=2900, got %d", agStats.ctxUsed)
+	if agStats.ctxUsed != 2700 {
+		t.Fatalf("expected ag ctxUsed=2700, got %d", agStats.ctxUsed)
 	}
 	if agStats.lastTokPerSec < 39 || agStats.lastTokPerSec > 41 {
 		t.Fatalf("expected ~40 tok/s over 10s span for 400 output tokens, got %v", agStats.lastTokPerSec)

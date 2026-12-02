@@ -451,7 +451,8 @@ func parseAGTranscriptQuota(tpath string, now time.Time) agTranscriptStats {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 32*1024), 4*1024*1024)
 
-	var prevTS float64
+	var pendingStart float64
+	var pendingOut int64
 	var maxCtxTS int64
 	for sc.Scan() {
 		raw := sc.Bytes()
@@ -474,6 +475,19 @@ func parseAGTranscriptQuota(tpath string, now time.Time) agTranscriptStats {
 			tsUnix = t.Unix()
 			tsFloat = float64(t.UnixNano()) / 1e9
 		}
+		if tsFloat > 0 {
+			if pendingOut >= 80 && pendingStart > 0 && tsFloat > pendingStart {
+				dt := tsFloat - pendingStart
+				if dt >= 1.0 && dt <= 180 {
+					tps := float64(pendingOut) / dt
+					if tps <= 320 {
+						stats.lastTokPerSec = math.Round(tps*10) / 10
+					}
+				}
+			}
+			pendingOut = 0
+			pendingStart = 0
+		}
 		if obj.Type == "PLANNER_RESPONSE" {
 			stepTok := obj.InputTokens + obj.OutputTokens
 			if tsUnix >= cutoff7d {
@@ -486,15 +500,10 @@ func parseAGTranscriptQuota(tpath string, now time.Time) agTranscriptStats {
 				maxCtxTS = tsUnix
 				stats.ctxUsed = obj.InputTokens + obj.CacheReadTokens + obj.OutputTokens
 			}
-			if obj.OutputTokens >= 80 && prevTS > 0 && tsFloat > prevTS {
-				dt := tsFloat - prevTS
-				if dt >= 0.5 && dt <= 180 {
-					stats.lastTokPerSec = math.Round((float64(obj.OutputTokens)/dt)*10) / 10
-				}
+			if tsFloat > 0 && obj.OutputTokens > 0 {
+				pendingStart = tsFloat
+				pendingOut = obj.OutputTokens
 			}
-		}
-		if tsFloat > 0 {
-			prevTS = tsFloat
 		}
 	}
 	return stats

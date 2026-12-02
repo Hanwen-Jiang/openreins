@@ -153,6 +153,12 @@ export const QuotaPill: React.FC<QuotaPillProps> = ({
       ? Math.min(100, Math.round((activeQuota.context_used / activeQuota.context_limit) * 100))
       : null;
 
+  const summaryTitle = `${HARNESS_LABELS[harness] || harness}: ${formatQuotaShortSummary(activeQuota)}${
+    activeQuota?.last_tok_per_sec && activeQuota.last_tok_per_sec > 0
+      ? ` · ${Math.round(activeQuota.last_tok_per_sec)} tok/s`
+      : ""
+  } (click for details)`;
+
   return (
     <div className="qp-wrap">
       <button
@@ -162,7 +168,7 @@ export const QuotaPill: React.FC<QuotaPillProps> = ({
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen((v) => !v)}
-        title="View remaining quota, rolling windows, context pressure, and token throughput"
+        title={summaryTitle}
       >
         <span className="qp-dot" style={{ background: dotColor }} aria-hidden="true" />
         {pRem != null ? (
@@ -177,26 +183,14 @@ export const QuotaPill: React.FC<QuotaPillProps> = ({
             )}
           </>
         ) : activeQuota?.balance_text ? (
-          <>
-            <span className="qp-metric">
-              余额 <strong>{activeQuota.balance_text}</strong>
-            </span>
-            <span className="qp-metric">
-              5h <strong>{formatCompactTokens(activeQuota.tokens_5h)}</strong>
-            </span>
-          </>
+          <span className="qp-metric">
+            <strong>{activeQuota.balance_text}</strong>
+          </span>
         ) : (
-          <>
-            <span className="qp-metric">
-              5h <strong>{formatCompactTokens(activeQuota?.tokens_5h)}</strong>
-            </span>
-            <span className="qp-metric">
-              周 <strong>{formatCompactTokens(activeQuota?.tokens_7d)}</strong>
-            </span>
-          </>
+          <span className="qp-metric">
+            5h <strong>{formatCompactTokens(activeQuota?.tokens_5h)}</strong>
+          </span>
         )}
-        <span className="qp-sep" aria-hidden="true" />
-        <span className="qp-tps mono">{tpsText}</span>
       </button>
 
       {open && activeQuota && (
@@ -295,19 +289,20 @@ export const QuotaPill: React.FC<QuotaPillProps> = ({
         .qp-wrap {
           position: relative;
           display: inline-flex;
+          flex-shrink: 0;
           max-width: 100%;
         }
         .qp-trigger {
           height: 28px;
-          padding: 0 9px;
+          padding: 0 8px;
           border-radius: 999px;
           border: 1px solid var(--line);
           background: var(--surface-2);
           color: var(--text-2);
           display: inline-flex;
           align-items: center;
-          gap: 6px;
-          font-size: 11.5px;
+          gap: 5px;
+          font-size: 12px;
           white-space: nowrap;
           cursor: pointer;
           transition: background 120ms ease, border-color 120ms ease, color 120ms ease;

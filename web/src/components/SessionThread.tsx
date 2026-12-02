@@ -23,6 +23,10 @@ interface Props {
   activeRun?: ActiveRun | null;
   currentHarness?: string;
   hasTargetSession?: boolean;
+  hasMoreHistory?: boolean;
+  totalEvents?: number;
+  loadingOlder?: boolean;
+  onLoadOlder?: () => Promise<void> | void;
   onApprove: (
     approvalId: string,
     approved: boolean,
@@ -52,45 +56,17 @@ export const SessionThread: React.FC<Props> = ({
   activeRun,
   currentHarness,
   hasTargetSession = false,
+  hasMoreHistory = false,
+  totalEvents = 0,
+  loadingOlder = false,
+  onLoadOlder,
   onApprove,
   onTriggerReview,
   onSelectRun,
 }) => {
+  // All hooks must remain unconditional above every early return (React Rules of Hooks).
   const segments = useMemo(() => buildSegments(events), [events]);
   const [pipeBusy, setPipeBusy] = useState(false);
-
-  if (loading && events.length === 0) {
-    return (
-      <div
-        aria-busy="true"
-        aria-label="Loading conversation"
-        style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}
-      >
-        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <Skeleton width="42%" height={38} radius={14} />
-        </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <Skeleton width="88%" height={14} />
-          <Skeleton width="76%" height={14} />
-          <Skeleton width="64%" height={14} />
-        </div>
-        <Skeleton width="100%" height={42} radius={10} />
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <Skeleton width="92%" height={14} />
-          <Skeleton width="70%" height={14} />
-        </div>
-      </div>
-    );
-  }
-
-  const lastSeg = segments[segments.length - 1];
-  const hasRunningTool =
-    lastSeg?.type === "tool_group" && lastSeg.tools.some((t) => t.tool_status === "running");
-  const waitingApproval =
-    lastSeg?.type === "event" &&
-    (lastSeg.event.kind === "approval_request" || lastSeg.event.kind === "question_request");
-  const hasLiveThinking = lastSeg?.type === "thinking_group";
-  const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval && !hasLiveThinking;
 
   const effHarness = activeRun?.harness || currentHarness || "antigravity";
   const defaultReviewer = effHarness === "codex" ? "claude-code" : "codex";
@@ -157,8 +133,60 @@ export const SessionThread: React.FC<Props> = ({
     return { agents, handoffs, tasks };
   }, [isPipelineStage, activeRun]);
 
+  if (loading && events.length === 0) {
+    return (
+      <div
+        aria-busy="true"
+        aria-label="Loading conversation"
+        style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}
+      >
+        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+          <Skeleton width="42%" height={38} radius={14} />
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <Skeleton width="88%" height={14} />
+          <Skeleton width="76%" height={14} />
+          <Skeleton width="64%" height={14} />
+        </div>
+        <Skeleton width="100%" height={42} radius={10} />
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <Skeleton width="92%" height={14} />
+          <Skeleton width="70%" height={14} />
+        </div>
+      </div>
+    );
+  }
+
+  const lastSeg = segments[segments.length - 1];
+  const hasRunningTool =
+    lastSeg?.type === "tool_group" && lastSeg.tools.some((t) => t.tool_status === "running");
+  const waitingApproval =
+    lastSeg?.type === "event" &&
+    (lastSeg.event.kind === "approval_request" || lastSeg.event.kind === "question_request");
+  const hasLiveThinking = lastSeg?.type === "thinking_group";
+  const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval && !hasLiveThinking;
+
   return (
     <div style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
+      {hasMoreHistory && onLoadOlder && (
+        <div style={{ display: "flex", justifyContent: "center" }}>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={loadingOlder}
+            onClick={() => onLoadOlder()}
+          >
+            Load earlier messages ({events.length} of {totalEvents || "…"} shown)
+          </Button>
+        </div>
+      )}
+
+      {!loading && events.length === 0 && (
+        <div style={{ textAlign: "center", padding: "36px 12px", fontSize: 13, color: "var(--muted)" }}>
+          No messages recorded in this session yet. Send a prompt below to continue.
+        </div>
+      )}
+
       {pipelineRelay && activeRun && (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <AgentHandoff
@@ -187,6 +215,7 @@ export const SessionThread: React.FC<Props> = ({
             <ThinkingState
               key={`th_${i}`}
               steps={seg.steps}
+              stepMs={isLastThinking ? 900 : 0}
               doneLabel="Thought process"
               collapseOnDone={!isLastThinking}
             />
@@ -196,7 +225,7 @@ export const SessionThread: React.FC<Props> = ({
         if (seg.type === "tool_group") {
           if (seg.tools.length === 1) {
             const t = seg.tools[0];
-            return <ToolRow key={`tc_${t.tool_id || i}`} tool={t} />;
+            return renderToolCallCard(t, `tc_${t.tool_id || i}`);
           }
           const anyRunning = seg.tools.some((t) => t.tool_status === "running");
           const anyError = seg.tools.some((t) => t.tool_status === "error");
@@ -207,9 +236,7 @@ export const SessionThread: React.FC<Props> = ({
               runningLabel="Working…"
               defaultOpen={anyRunning || anyError}
             >
-              {seg.tools.map((t, ti) => (
-                <ToolRow key={`${t.tool_id || ti}`} tool={t} />
-              ))}
+              {seg.tools.map((t, ti) => renderToolCallCard(t, `${t.tool_id || ti}`))}
             </ToolCallGroup>
           );
         }
@@ -498,12 +525,13 @@ export const SessionDecisionDock: React.FC<{
   );
 };
 
-const ToolRow: React.FC<{ tool: MergedTool }> = ({ tool }) => {
+function renderToolCallCard(tool: MergedTool, key: string) {
   const status = toToolStatus(tool.tool_status);
   const name = tool.tool_name || "tool";
   const summary = summarizeToolCall(name, tool.parsedArgs, status);
   return (
     <ToolCallCard
+      key={key}
       name={name}
       summary={summary}
       icon={pickToolIcon(name)}
@@ -514,7 +542,7 @@ const ToolRow: React.FC<{ tool: MergedTool }> = ({ tool }) => {
       startedAt={status === "running" && tool.timestamp ? tool.timestamp * 1000 : undefined}
     />
   );
-};
+}
 
 const ThreadApproval: React.FC<{
   event: TranscriptEvent;

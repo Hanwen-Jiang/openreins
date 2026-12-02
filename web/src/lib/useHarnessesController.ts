@@ -22,6 +22,9 @@ export interface HarnessesController {
   sessionsLoading: boolean;
   probesLoading: boolean;
   transcriptLoading: boolean;
+  transcriptHasMore: boolean;
+  transcriptTotal: number;
+  loadingOlder: boolean;
   selectedSession: SessionSummary | null;
   selectedRunId: string;
   activeRun: ActiveRun | null;
@@ -40,6 +43,7 @@ export interface HarnessesController {
   refreshCatalogs: () => Promise<void>;
   refreshQuotas: (force?: boolean) => Promise<void>;
   openSession: (s: SessionSummary) => Promise<void>;
+  loadOlderTranscript: () => Promise<void>;
   openRun: (runId: string) => void;
   startNewThread: (presetHarness?: string, presetRootId?: string, presetScope?: string) => void;
   submitComposerRun: (payload: {
@@ -83,6 +87,11 @@ export function useHarnessesController(
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [probesLoading, setProbesLoading] = useState(false);
   const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const [transcriptHasMore, setTranscriptHasMore] = useState(false);
+  const [transcriptTotal, setTranscriptTotal] = useState(0);
+  const [transcriptNextBefore, setTranscriptNextBefore] = useState(0);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const transcriptReqSeq = useRef(0);
 
   const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string>("");
@@ -252,6 +261,7 @@ export function useHarnessesController(
 
   const openSession = async (s: SessionSummary) => {
     if (!rpc) return;
+    const seq = ++transcriptReqSeq.current;
     setSelectedRunId("");
     setSelectedSession(s);
     changeHarness(s.harness);
@@ -260,24 +270,82 @@ export function useHarnessesController(
     if (matchedRoot) setRootId(matchedRoot.id);
     setErr("");
     setTranscript([]);
+    setTranscriptHasMore(false);
+    setTranscriptTotal(0);
+    setTranscriptNextBefore(0);
+    setLoadingOlder(false);
     setTranscriptLoading(true);
     try {
-      const res = await rpc.call<{ events: TranscriptEvent[] }>("harness.transcript", {
+      const res = await rpc.call<{
+        events: TranscriptEvent[];
+        total?: number;
+        has_more?: boolean;
+        next_before?: number;
+      }>("harness.transcript", {
         harness: s.harness,
         scope: s.scope,
         session_id: s.id,
+        limit: 220,
       });
-      setTranscript(res.events || []);
+      if (seq !== transcriptReqSeq.current) return;
+      const evs = res.events || [];
+      setTranscript(evs);
+      setTranscriptHasMore(Boolean(res.has_more));
+      setTranscriptTotal(res.total ?? evs.length);
+      setTranscriptNextBefore(res.next_before ?? 0);
       void refreshQuotas(false, s.harness, s.id);
     } catch (ex: any) {
+      if (seq !== transcriptReqSeq.current) return;
       setTranscript([]);
       setErr(ex.message || "Failed to load transcript");
     } finally {
-      setTranscriptLoading(false);
+      if (seq === transcriptReqSeq.current) {
+        setTranscriptLoading(false);
+      }
+    }
+  };
+
+  const loadOlderTranscript = async () => {
+    if (!rpc || !selectedSession || !transcriptHasMore || loadingOlder) return;
+    const seq = transcriptReqSeq.current;
+    setLoadingOlder(true);
+    try {
+      const res = await rpc.call<{
+        events: TranscriptEvent[];
+        total?: number;
+        has_more?: boolean;
+        next_before?: number;
+      }>("harness.transcript", {
+        harness: selectedSession.harness,
+        scope: selectedSession.scope,
+        session_id: selectedSession.id,
+        limit: 220,
+        before_index: transcriptNextBefore,
+      });
+      if (seq !== transcriptReqSeq.current) return;
+      const older = res.events || [];
+      setTranscript((prev) => [...older, ...prev]);
+      setTranscriptHasMore(Boolean(res.has_more));
+      if (typeof res.total === "number") setTranscriptTotal(res.total);
+      setTranscriptNextBefore(res.next_before ?? 0);
+    } catch (ex: any) {
+      if (seq === transcriptReqSeq.current) {
+        setErr(ex.message || "Failed to load earlier messages");
+      }
+    } finally {
+      if (seq === transcriptReqSeq.current) {
+        setLoadingOlder(false);
+      }
     }
   };
 
   const openRun = (runId: string) => {
+    transcriptReqSeq.current++;
+    setTranscriptHasMore(false);
+    setTranscriptTotal(0);
+    setTranscriptNextBefore(0);
+    setLoadingOlder(false);
+    setTranscriptLoading(false);
     const r = runs[runId];
     setSelectedSession(null);
     setSelectedRunId(runId);
@@ -294,6 +362,12 @@ export function useHarnessesController(
     presetRootId?: string,
     presetScope?: string
   ) => {
+    transcriptReqSeq.current++;
+    setTranscriptHasMore(false);
+    setTranscriptTotal(0);
+    setTranscriptNextBefore(0);
+    setLoadingOlder(false);
+    setTranscriptLoading(false);
     setSelectedRunId("");
     setSelectedSession(null);
     setTranscript([]);
@@ -460,6 +534,9 @@ export function useHarnessesController(
     sessionsLoading,
     probesLoading,
     transcriptLoading,
+    transcriptHasMore,
+    transcriptTotal,
+    loadingOlder,
     selectedSession,
     selectedRunId,
     activeRun,
@@ -478,6 +555,7 @@ export function useHarnessesController(
     refreshCatalogs,
     refreshQuotas,
     openSession,
+    loadOlderTranscript,
     openRun,
     startNewThread,
     submitComposerRun,

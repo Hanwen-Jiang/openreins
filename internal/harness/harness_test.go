@@ -787,3 +787,35 @@ func int64Str(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestTranscriptPaginationBudget(t *testing.T) {
+	bigText := strings.Repeat("A", 20000)
+	evs := make([]TranscriptEvent, 500)
+	for i := range evs {
+		evs[i] = TranscriptEvent{
+			Kind:       "assistant_text",
+			Content:    bigText,
+			ToolArgs:   strings.Repeat("B", 3000),
+			ToolOutput: strings.Repeat("C", 5000),
+		}
+	}
+	page, total, hasMore, nextBefore := paginateTranscriptForRPC(evs, 220, nil)
+	if total != 500 || !hasMore || nextBefore <= 0 {
+		t.Fatalf("unexpected pagination metadata: total=%d hasMore=%v nextBefore=%d", total, hasMore, nextBefore)
+	}
+	raw, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > maxTranscriptRPCPayloadBytes {
+		t.Fatalf("expected page JSON <= %d bytes, got %d", maxTranscriptRPCPayloadBytes, len(raw))
+	}
+	if len(page[0].ToolArgs) > 1204 || len(page[0].ToolOutput) > 2404 {
+		t.Fatalf("expected oversized tool fields truncated, got args=%d out=%d", len(page[0].ToolArgs), len(page[0].ToolOutput))
+	}
+
+	prevPage, _, _, prevNext := paginateTranscriptForRPC(evs, 100, &nextBefore)
+	if len(prevPage) == 0 || prevNext >= nextBefore {
+		t.Fatalf("expected earlier page before %d, got len=%d next=%d", nextBefore, len(prevPage), prevNext)
+	}
+}

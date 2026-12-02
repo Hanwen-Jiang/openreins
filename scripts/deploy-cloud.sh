@@ -64,7 +64,11 @@ def cf(method, path, body=None):
     req = urllib.request.Request(
         f"https://api.cloudflare.com/client/v4{path}",
         data=data,
-        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+            "User-Agent": "OpenReins-Deploy/1.0",
+        },
         method=method,
     )
     with urllib.request.urlopen(req, timeout=20) as r:
@@ -131,14 +135,22 @@ def cf(method, path, body=None):
     req = urllib.request.Request(
         f"https://api.cloudflare.com/client/v4{path}",
         data=data,
-        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+            "User-Agent": "OpenReins-Deploy/1.0",
+        },
         method=method,
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             return r.status, json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode())
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"errors": [raw[:200]]}
 
 binding_cfg = {
     "production": {"services": {"HUB": {"service": "openreins-hub", "environment": "production"}}},
@@ -153,9 +165,17 @@ if st == 404:
         "deployment_configs": binding_cfg,
     })
 else:
-    st, proj = cf("PATCH", f"/accounts/{acc}/pages/projects/openreins", {
-        "deployment_configs": binding_cfg,
-    })
+    cur_svc = (
+        ((proj.get("result") or {}).get("deployment_configs") or {})
+        .get("production", {})
+        .get("services", {})
+        .get("HUB", {})
+        .get("service")
+    )
+    if cur_svc != "openreins-hub":
+        st, proj = cf("PATCH", f"/accounts/{acc}/pages/projects/openreins", {
+            "deployment_configs": binding_cfg,
+        })
 if st >= 400:
     raise SystemExit(f"Pages project setup failed ({st}): {proj.get('errors')}")
 print(proj["result"]["subdomain"])
@@ -182,14 +202,22 @@ def cf(tok, method, path, body=None):
     req = urllib.request.Request(
         f"https://api.cloudflare.com/client/v4{path}",
         data=data,
-        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+            "User-Agent": "OpenReins-Deploy/1.0",
+        },
         method=method,
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             return r.status, json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode())
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"errors": [raw[:200]]}
 
 # 1. Upsert CNAME reins.nsnzd.com -> <pages_subdomain> (proxied=False for cross-account SSL validation)
 st, recs = cf(tok_dns, "GET", f"/zones/{zone_id}/dns_records?name={hostname}")

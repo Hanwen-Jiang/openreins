@@ -810,9 +810,11 @@ func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawM
 
 	case "harness.transcript":
 		var p struct {
-			Harness   string `json:"harness"`
-			Scope     string `json:"scope"`
-			SessionID string `json:"session_id"`
+			Harness     string `json:"harness"`
+			Scope       string `json:"scope"`
+			SessionID   string `json:"session_id"`
+			Limit       int    `json:"limit"`
+			BeforeIndex *int   `json:"before_index"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || p.Harness == "" || p.SessionID == "" {
 			return nil, protocol.NewRPCError(protocol.CodeInvalidParams, "harness and session_id are required"), true
@@ -821,7 +823,13 @@ func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawM
 		if err != nil {
 			return nil, protocol.NewRPCError(protocol.CodeHarnessError, err.Error()), true
 		}
-		return map[string]any{"events": evs}, nil, true
+		page, total, hasMore, nextBefore := paginateTranscriptForRPC(evs, p.Limit, p.BeforeIndex)
+		return map[string]any{
+			"events":      page,
+			"total":       total,
+			"has_more":    hasMore,
+			"next_before": nextBefore,
+		}, nil, true
 
 	case "harness.run":
 		var req RunRequest
@@ -931,4 +939,59 @@ Before writing implementation code, interview the user step-by-step to resolve a
 - Wait for the user's response after each round until design alignment is complete.`, rest)
 	}
 	return prompt
+}
+
+const maxTranscriptRPCPayloadBytes = 650 * 1024
+
+func paginateTranscriptForRPC(evs []TranscriptEvent, limit int, beforeIdx *int) (page []TranscriptEvent, total int, hasMore bool, nextBefore int) {
+	total = len(evs)
+	if total == 0 {
+		return []TranscriptEvent{}, 0, false, 0
+	}
+	for i := range evs {
+		evs[i].Index = i
+	}
+	end := total
+	if beforeIdx != nil && *beforeIdx >= 0 && *beforeIdx < end {
+		end = *beforeIdx
+	}
+	if end == 0 {
+		return []TranscriptEvent{}, total, false, 0
+	}
+	if limit <= 0 {
+		limit = 220
+	} else if limit > 400 {
+		limit = 400
+	}
+	start := 0
+	if end > limit {
+		start = end - limit
+	}
+	page = make([]TranscriptEvent, end-start)
+	for i := start; i < end; i++ {
+		ev := evs[i]
+		if len(ev.ToolArgs) > 1200 {
+			ev.ToolArgs = truncateStr(ev.ToolArgs, 1200)
+		}
+		if len(ev.ToolOutput) > 2400 {
+			ev.ToolOutput = truncateStr(ev.ToolOutput, 2400)
+		}
+		if len(ev.Content) > 32000 {
+			ev.Content = truncateStr(ev.Content, 32000)
+		}
+		page[i-start] = ev
+	}
+	for len(page) > 1 {
+		b, err := json.Marshal(page)
+		if err != nil || len(b) <= maxTranscriptRPCPayloadBytes {
+			break
+		}
+		drop := len(page) / 4
+		if drop < 1 {
+			drop = 1
+		}
+		page = page[drop:]
+		start += drop
+	}
+	return page, total, start > 0, start
 }

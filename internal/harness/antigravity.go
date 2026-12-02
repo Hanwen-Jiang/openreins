@@ -373,39 +373,82 @@ func (a *antigravityAdapter) GetTranscript(ctx context.Context, scopes *scope.Ma
 	resolvedID := resolveAGConversationID(home, sessionID)
 	logsDir := filepath.Join(home, ".gemini", "antigravity", "brain", filepath.Base(resolvedID), ".system_generated", "logs")
 	tpath := filepath.Join(logsDir, "transcript.jsonl")
-	raw, err := os.ReadFile(tpath)
+
+	f, err := os.Open(tpath)
 	if err != nil {
 		return nil, err
 	}
-	fullByStep := map[int]map[string]any{}
-	if fullRaw, ferr := os.ReadFile(filepath.Join(logsDir, "transcript_full.jsonl")); ferr == nil {
-		for _, ln := range strings.Split(string(fullRaw), "\n") {
-			if strings.TrimSpace(ln) == "" {
-				continue
+	defer f.Close()
+
+	var rawEntries []map[string]any
+	neededFullSteps := map[int]bool{}
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		rawLine := sc.Bytes()
+		if len(bytes.TrimSpace(rawLine)) == 0 {
+			continue
+		}
+		if !bytes.Contains(rawLine, []byte(`"USER_INPUT"`)) &&
+			!bytes.Contains(rawLine, []byte(`"SYSTEM_MESSAGE"`)) &&
+			!bytes.Contains(rawLine, []byte(`"PLANNER_RESPONSE"`)) {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal(rawLine, &obj) != nil {
+			continue
+		}
+		typ := strVal(obj["type"])
+		if typ != "USER_INPUT" && typ != "SYSTEM_MESSAGE" && typ != "PLANNER_RESPONSE" {
+			continue
+		}
+		if trunc, ok := obj["truncated_fields"].([]any); ok && len(trunc) > 0 {
+			if step, sok := asInt(obj["step_index"]); sok {
+				neededFullSteps[step] = true
 			}
-			var obj map[string]any
-			if json.Unmarshal([]byte(ln), &obj) == nil {
-				if step, ok := asInt(obj["step_index"]); ok {
-					fullByStep[step] = obj
+		}
+		rawEntries = append(rawEntries, obj)
+	}
+
+	fullByStep := map[int]map[string]any{}
+	if len(neededFullSteps) > 0 {
+		if ff, ferr := os.Open(filepath.Join(logsDir, "transcript_full.jsonl")); ferr == nil {
+			fsc := bufio.NewScanner(ff)
+			fsc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+			for fsc.Scan() {
+				fln := fsc.Bytes()
+				if len(bytes.TrimSpace(fln)) == 0 {
+					continue
+				}
+				if !bytes.Contains(fln, []byte(`"USER_INPUT"`)) &&
+					!bytes.Contains(fln, []byte(`"SYSTEM_MESSAGE"`)) &&
+					!bytes.Contains(fln, []byte(`"PLANNER_RESPONSE"`)) {
+					continue
+				}
+				var stepHdr struct {
+					StepIndex *int `json:"step_index"`
+				}
+				if json.Unmarshal(fln, &stepHdr) != nil || stepHdr.StepIndex == nil || !neededFullSteps[*stepHdr.StepIndex] {
+					continue
+				}
+				var obj map[string]any
+				if json.Unmarshal(fln, &obj) == nil {
+					fullByStep[*stepHdr.StepIndex] = obj
 				}
 			}
+			ff.Close()
 		}
 	}
 
 	var events []TranscriptEvent
 	idx := 0
-	for _, ln := range strings.Split(string(raw), "\n") {
-		if strings.TrimSpace(ln) == "" {
-			continue
-		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(ln), &obj) != nil {
-			continue
-		}
-		step, _ := asInt(obj["step_index"])
+	for _, obj := range rawEntries {
 		if trunc, ok := obj["truncated_fields"].([]any); ok && len(trunc) > 0 {
-			if full, ok := fullByStep[step]; ok {
-				obj = full
+			if step, sok := asInt(obj["step_index"]); sok {
+				if full, ok := fullByStep[step]; ok {
+					obj = full
+				}
 			}
 		}
 		ts := parseTimestampUnix(strVal(obj["created_at"]))

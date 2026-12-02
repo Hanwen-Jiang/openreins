@@ -39,6 +39,9 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
     runs,
     probesLoading,
     transcriptLoading,
+    transcriptHasMore,
+    transcriptTotal,
+    loadingOlder,
     selectedSession,
     activeRun,
     displayedEvents,
@@ -53,6 +56,8 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
     changeHarness,
     refreshCatalogs,
     refreshQuotas,
+    openSession,
+    loadOlderTranscript,
     submitComposerRun,
     triggerReview,
     applyReviewFix,
@@ -90,7 +95,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
   }, [runs]);
 
   const installedProbes = probes.filter((p) => p.installed);
-  const isNewConversation = displayedEvents.length === 0 && !transcriptLoading;
+  const isNewConversation = !selectedSession && !activeRun && displayedEvents.length === 0 && !transcriptLoading;
 
   if (isNewConversation) {
     return (
@@ -153,7 +158,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
                 quotas={quotas}
                 onRefreshQuotas={() => refreshQuotas(true)}
                 onSubmitRun={submitComposerRun}
-                onCancelRun={() => activeRun && cancelRun(activeRun.run_id)}
+                onCancelRun={() => {}}
               />
             </div>
 
@@ -235,37 +240,48 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
-      <ScrollArea style={{ flex: 1, minHeight: 0 }}>
-        <div style={{ padding: "24px 24px 18px" }}>
-          {err && (
-            <div style={{ maxWidth: 740, margin: "0 auto 14px" }}>
-              <Badge tone="danger">{err}</Badge>
-            </div>
-          )}
+      <ThreadErrorBoundary
+        resetKey={activeRun?.run_id || selectedSession?.id || "home"}
+        onRetry={() => {
+          if (selectedSession) void openSession(selectedSession);
+        }}
+      >
+        <ScrollArea style={{ flex: 1, minHeight: 0 }}>
+          <div style={{ padding: "24px 24px 18px" }}>
+            {err && (
+              <div style={{ maxWidth: 740, margin: "0 auto 14px" }}>
+                <Badge tone="danger">{err}</Badge>
+              </div>
+            )}
 
-          <SessionThread
-            events={displayedEvents}
-            loading={transcriptLoading}
-            isRunning={isActiveRunning}
-            showThinking={true}
-            activeRun={activeRun}
-            currentHarness={activeRun?.harness || selectedSession?.harness || harness}
-            hasTargetSession={Boolean(selectedSession)}
-            onApprove={approveTool}
-            onTriggerReview={triggerReview}
-            onSelectRun={openRun}
-          />
-        </div>
-      </ScrollArea>
+            <SessionThread
+              events={displayedEvents}
+              loading={transcriptLoading}
+              isRunning={isActiveRunning}
+              showThinking={true}
+              activeRun={activeRun}
+              currentHarness={activeRun?.harness || selectedSession?.harness || harness}
+              hasTargetSession={Boolean(selectedSession)}
+              hasMoreHistory={!activeRun && transcriptHasMore}
+              totalEvents={transcriptTotal}
+              loadingOlder={loadingOlder}
+              onLoadOlder={loadOlderTranscript}
+              onApprove={approveTool}
+              onTriggerReview={triggerReview}
+              onSelectRun={openRun}
+            />
+          </div>
+        </ScrollArea>
 
-      <SessionDecisionDock
-        events={displayedEvents}
-        activeRun={activeRun}
-        currentHarness={activeRun?.harness || selectedSession?.harness || harness}
-        onApprove={approveTool}
-        onApplyReviewFix={applyReviewFix}
-        onDismissReview={dismissReview}
-      />
+        <SessionDecisionDock
+          events={displayedEvents}
+          activeRun={activeRun}
+          currentHarness={activeRun?.harness || selectedSession?.harness || harness}
+          onApprove={approveTool}
+          onApplyReviewFix={applyReviewFix}
+          onDismissReview={dismissReview}
+        />
+      </ThreadErrorBoundary>
 
       <AgentComposer
         rpc={rpc}
@@ -292,3 +308,43 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
     </div>
   );
 };
+
+class ThreadErrorBoundary extends React.Component<
+  { resetKey: string; onRetry?: () => void; children: React.ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div style={{ flex: 1, minHeight: 0, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
+          <div style={{ maxWidth: 520, width: "100%", display: "flex", flexDirection: "column", alignItems: "center", gap: 12, textAlign: "center" }}>
+            <Badge tone="danger">Conversation failed to render: {this.state.error.message || "Unexpected error"}</Badge>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                this.setState({ error: null });
+                this.props.onRetry?.();
+              }}
+            >
+              Retry
+            </Button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}

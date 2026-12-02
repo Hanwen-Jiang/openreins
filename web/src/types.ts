@@ -222,7 +222,13 @@ export interface LiveHarnessEvent {
 export interface ModelOption {
   id: string;
   label: string;
+  description?: string;
+  category?: string;
+  thinking_model?: string;
   badge?: string;
+  speed?: number;
+  quality?: number;
+  cost?: number;
   default_effort?: string;
   efforts?: string[];
   submodels?: ModelOption[];

@@ -16,7 +16,13 @@ import (
 type ModelOption struct {
 	ID            string        `json:"id"`
 	Label         string        `json:"label"`
+	Description   string        `json:"description,omitempty"`
+	Category      string        `json:"category,omitempty"`
+	ThinkingModel string        `json:"thinking_model,omitempty"`
 	Badge         string        `json:"badge,omitempty"`
+	Speed         int           `json:"speed,omitempty"`
+	Quality       int           `json:"quality,omitempty"`
+	Cost          int           `json:"cost,omitempty"`
 	DefaultEffort string        `json:"default_effort,omitempty"`
 	Efforts       []string      `json:"efforts,omitempty"`
 	Submodels     []ModelOption `json:"submodels,omitempty"`
@@ -57,12 +63,22 @@ var (
 )
 
 var defaultAntigravityAvailable = []string{
+	"gemini-pro-orchestrator-neon",
+	"gemini-pro-orchestrator-argon",
+	"gemini-pro-orchestrator",
 	"gemini-4-hydrogen-low",
 	"gemini-4-hydrogen-medium",
 	"gemini-4-hydrogen-high",
 	"gemini-4-hydrogen-xhigh",
+	"gemini-4-neon-low",
+	"gemini-4-neon-medium",
+	"gemini-4-neon-high",
+	"gemini-4-neon-xhigh",
 	"gemini-4-hydrogen-tiered-high",
 	"gemini-4-hydrogen-tiered-xhigh",
+	"gemini-4-carbon-low",
+	"gemini-4-carbon-medium",
+	"gemini-4-carbon-high",
 	"claude-opus-5-5-low",
 	"claude-opus-5-5-medium",
 	"claude-opus-5-5-high",
@@ -137,48 +153,173 @@ func parseAvailableModelsFromErr(msg string) []string {
 	return out
 }
 
+type agFamilySpec struct {
+	Label         string
+	Category      string
+	ThinkingModel string
+	Badge         string
+	Description   string
+	Speed         int
+	Quality       int
+	Cost          int
+}
+
+var agFamilySpecs = map[string]agFamilySpec{
+	"gemini-pro-orchestrator-neon": {
+		Label:         "Orchestrator · Neon",
+		Category:      "Two-Phase Orchestrators",
+		ThinkingModel: "Think: Gemini 4 Neon",
+		Badge:         "Frontier",
+		Description:   "Neon deep-thinking planner → fast Hydrogen executor",
+		Speed:         3,
+		Quality:       5,
+		Cost:          5,
+	},
+	"gemini-pro-orchestrator-argon": {
+		Label:         "Orchestrator · Argon",
+		Category:      "Two-Phase Orchestrators",
+		ThinkingModel: "Think: Gemini 4 Argon",
+		Badge:         "Balanced",
+		Description:   "Argon reasoning planner → fast Hydrogen executor",
+		Speed:         4,
+		Quality:       5,
+		Cost:          4,
+	},
+	"gemini-pro-orchestrator": {
+		Label:         "Orchestrator · Hydrogen",
+		Category:      "Two-Phase Orchestrators",
+		ThinkingModel: "Think: Gemini 4 Hydrogen",
+		Badge:         "Agile",
+		Description:   "Hydrogen planner → fast executor for agile multi-step work",
+		Speed:         4,
+		Quality:       4,
+		Cost:          3,
+	},
+	"gemini-4-hydrogen": {
+		Label:         "Gemini 4 Hydrogen",
+		Category:      "Direct Reasoning Models",
+		ThinkingModel: "Gemini 4 Hydrogen",
+		Badge:         "Default",
+		Description:   "Flagship full-stack coding & agentic execution",
+		Speed:         4,
+		Quality:       5,
+		Cost:          3,
+	},
+	"gemini-4-neon": {
+		Label:         "Gemini 4 Neon",
+		Category:      "Direct Reasoning Models",
+		ThinkingModel: "Gemini 4 Neon",
+		Badge:         "New",
+		Description:   "Frontier deep reasoning & complex system architecture",
+		Speed:         3,
+		Quality:       5,
+		Cost:          5,
+	},
+	"gemini-4-hydrogen-tiered": {
+		Label:         "Gemini 4 Hydrogen Tiered",
+		Category:      "Direct Reasoning Models",
+		ThinkingModel: "Hydrogen Tiered",
+		Badge:         "High/XHigh",
+		Description:   "High-depth tiered compute (supports High & XHigh only)",
+		Speed:         3,
+		Quality:       5,
+		Cost:          4,
+	},
+	"gemini-4-carbon": {
+		Label:         "Gemini 4 Carbon",
+		Category:      "Direct Reasoning Models",
+		ThinkingModel: "Gemini 4 Carbon",
+		Badge:         "New",
+		Description:   "Structured analytical reasoning & code synthesis",
+		Speed:         4,
+		Quality:       4,
+		Cost:          3,
+	},
+	"gemini-4-argon": {
+		Label:         "Gemini 4 Argon",
+		Category:      "Direct Reasoning Models",
+		ThinkingModel: "Gemini 4 Argon",
+		Badge:         "New",
+		Description:   "Balanced multi-step reasoning & planning",
+		Speed:         4,
+		Quality:       5,
+		Cost:          4,
+	},
+	"claude-opus-5-5": {
+		Label:         "Claude Opus 5.5",
+		Category:      "Direct Reasoning Models",
+		ThinkingModel: "Anthropic Opus 5.5",
+		Badge:         "Max Quality",
+		Description:   "Deep architecture, nuanced refactoring & code review",
+		Speed:         2,
+		Quality:       5,
+		Cost:          5,
+	},
+	"claude-sonnet-5-5": {
+		Label:         "Claude Sonnet 5.5",
+		Category:      "Direct Reasoning Models",
+		ThinkingModel: "Anthropic Sonnet 5.5",
+		Badge:         "",
+		Description:   "Fast, reliable daily software engineering",
+		Speed:         4,
+		Quality:       4,
+		Cost:          3,
+	},
+	"gemini-3.8-flash-tiered": {
+		Label:         "Gemini 3.8 Flash Tiered",
+		Category:      "Fast & Lightweight",
+		ThinkingModel: "Flash Tiered",
+		Badge:         "Fast",
+		Description:   "High-throughput rapid iteration (fixed reasoning tier)",
+		Speed:         5,
+		Quality:       4,
+		Cost:          2,
+	},
+	"gemini-3.5-flash-lite": {
+		Label:         "Gemini 3.5 Flash Lite",
+		Category:      "Fast & Lightweight",
+		ThinkingModel: "Flash Lite",
+		Badge:         "Ultra Fast",
+		Description:   "Instant lightweight lookups & quick edits",
+		Speed:         5,
+		Quality:       3,
+		Cost:          1,
+	},
+}
+
 func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string) {
 	if len(avail) == 0 {
 		avail = defaultAntigravityAvailable
-	}
-	availSet := make(map[string]bool, len(avail))
-	for _, id := range avail {
-		availSet[id] = true
 	}
 
 	// Group available exact IDs into clean base families + effort levels
 	type familyMeta struct {
 		base    string
-		label   string
-		badge   string
+		spec    agFamilySpec
 		efforts []string
-		defEff  string
 	}
 	order := []string{
+		"gemini-pro-orchestrator-neon",
+		"gemini-pro-orchestrator-argon",
+		"gemini-pro-orchestrator",
 		"gemini-4-hydrogen",
+		"gemini-4-neon",
 		"gemini-4-hydrogen-tiered",
+		"gemini-4-carbon",
+		"gemini-4-argon",
 		"claude-opus-5-5",
 		"claude-sonnet-5-5",
 		"gemini-3.8-flash-tiered",
 		"gemini-3.5-flash-lite",
 	}
-	prettyNames := map[string]string{
-		"gemini-4-hydrogen":        "Gemini 4 Hydrogen",
-		"gemini-4-hydrogen-tiered": "Gemini 4 Hydrogen Tiered",
-		"gemini-4-neon":            "Gemini 4 Neon",
-		"gemini-4-carbon":          "Gemini 4 Carbon",
-		"claude-opus-5-5":          "Claude Opus 5.5",
-		"claude-sonnet-5-5":        "Claude Sonnet 5.5",
-		"gemini-3.8-flash-tiered":  "Gemini 3.8 Flash Tiered",
-		"gemini-3.5-flash-lite":    "Gemini 3.5 Flash Lite",
-	}
+	effortSuffixes := []string{"-xhigh", "-high", "-medium", "-low", "-max", "-ultra", "-minimal"}
 
 	families := map[string]*familyMeta{}
 	var dynamicKeys []string
 	for _, exact := range avail {
 		base := exact
 		eff := ""
-		for _, candEff := range []string{"-xhigh", "-high", "-medium", "-low"} {
+		for _, candEff := range effortSuffixes {
 			if strings.HasSuffix(exact, candEff) {
 				base = strings.TrimSuffix(exact, candEff)
 				eff = strings.TrimPrefix(candEff, "-")
@@ -187,24 +328,51 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 		}
 		fm, ok := families[base]
 		if !ok {
-			lbl := prettyNames[base]
-			if lbl == "" {
-				lbl = base
+			spec, hasSpec := agFamilySpecs[base]
+			if !hasSpec {
+				spec = agFamilySpec{
+					Label:       base,
+					Category:    "Additional Host Models",
+					Description: "Dynamically discovered host model",
+					Speed:       4,
+					Quality:     4,
+					Cost:        3,
+				}
+				if strings.Contains(base, "orchestrator") {
+					spec.Category = "Two-Phase Orchestrators"
+					spec.ThinkingModel = "Planner: " + base
+					spec.Description = "Two-phase Plan → Execute orchestrator"
+				} else if strings.HasPrefix(base, "gemini-4-") || strings.Contains(base, "-5-5") {
+					spec.Badge = "New"
+				}
 			}
-			badge := ""
-			if strings.HasPrefix(base, "gemini-4-") || strings.Contains(base, "-5-5") {
-				badge = "New"
-			}
-			fm = &familyMeta{base: base, label: lbl, badge: badge}
+			fm = &familyMeta{base: base, spec: spec}
 			families[base] = fm
 			dynamicKeys = append(dynamicKeys, base)
 		}
 		if eff != "" {
-			fm.efforts = append(fm.efforts, eff)
+			seenEff := false
+			for _, existing := range fm.efforts {
+				if existing == eff {
+					seenEff = true
+					break
+				}
+			}
+			if !seenEff {
+				fm.efforts = append(fm.efforts, eff)
+			}
 		}
 	}
 
-	effortOrder := map[string]int{"low": 1, "medium": 2, "high": 3, "xhigh": 4}
+	effortOrder := map[string]int{
+		"minimal": 1,
+		"low":     2,
+		"medium":  3,
+		"high":    4,
+		"xhigh":   5,
+		"max":     6,
+		"ultra":   7,
+	}
 	var models []ModelOption
 	used := map[string]bool{}
 	appendFamily := func(base string) {
@@ -213,7 +381,6 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 			return
 		}
 		used[base] = true
-		// Sort efforts low -> medium -> high -> xhigh
 		sortedEff := make([]string, len(fm.efforts))
 		copy(sortedEff, fm.efforts)
 		for i := 0; i < len(sortedEff); i++ {
@@ -240,8 +407,14 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 		}
 		models = append(models, ModelOption{
 			ID:            fm.base,
-			Label:         fm.label,
-			Badge:         fm.badge,
+			Label:         fm.spec.Label,
+			Description:   fm.spec.Description,
+			Category:      fm.spec.Category,
+			ThinkingModel: fm.spec.ThinkingModel,
+			Badge:         fm.spec.Badge,
+			Speed:         fm.spec.Speed,
+			Quality:       fm.spec.Quality,
+			Cost:          fm.spec.Cost,
 			DefaultEffort: defEff,
 			Efforts:       sortedEff,
 		})
@@ -254,43 +427,12 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 		appendFamily(b)
 	}
 
-	// Build Orchestrator group using only actually available models
-	var submodels []ModelOption
-	for _, m := range models {
-		if len(m.Efforts) > 0 {
-			submodels = append(submodels, ModelOption{
-				ID:            "orchestrator:" + m.ID,
-				Label:         m.Label,
-				DefaultEffort: m.DefaultEffort,
-				Efforts:       m.Efforts,
-			})
-		}
-		if len(submodels) >= 3 {
-			break
-		}
-	}
-	if len(submodels) > 0 {
-		models = append([]ModelOption{{
-			ID:            "orchestrator",
-			Label:         "Orchestrator",
-			Badge:         "New",
-			DefaultEffort: submodels[0].DefaultEffort,
-			Submodels:     submodels,
-		}}, models...)
-	}
-
 	defModel := "gemini-4-hydrogen"
 	defEffort := "high"
 	if _, ok := families["gemini-4-hydrogen"]; !ok && len(models) > 0 {
-		if len(models[0].Submodels) > 0 {
-			defModel = models[0].Submodels[0].ID
-			defEffort = models[0].Submodels[0].DefaultEffort
-		} else {
-			defModel = models[0].ID
-			defEffort = models[0].DefaultEffort
-		}
+		defModel = models[0].ID
+		defEffort = models[0].DefaultEffort
 	}
-	_ = availSet
 	return models, defModel, defEffort
 }
 
@@ -361,10 +503,10 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 		{
 			Harness: "claude-code",
 			Models: []ModelOption{
-				{ID: "", Label: "Default (Profile)", DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "max"}},
-				{ID: "claude-opus-4-8", Label: "Claude Opus 4.8", Badge: "Max", DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "max"}},
-				{ID: "claude-sonnet-4-8", Label: "Claude Sonnet 4.8", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
-				{ID: "claude-haiku-4-5-20251001", Label: "Claude Haiku 4.5", DefaultEffort: "low", Efforts: []string{"low", "medium", "high"}},
+				{ID: "", Label: "Default (Profile)", Category: "Claude Code Models", Description: "Uses your host Claude Code profile default", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "max"}},
+				{ID: "claude-opus-4-8", Label: "Claude Opus 4.8", Category: "Claude Code Models", Description: "Maximum architectural reasoning & complex code review", Badge: "Max", Speed: 2, Quality: 5, Cost: 5, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "max"}},
+				{ID: "claude-sonnet-4-8", Label: "Claude Sonnet 4.8", Category: "Claude Code Models", Description: "Balanced speed & strong daily coding", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
+				{ID: "claude-haiku-4-5-20251001", Label: "Claude Haiku 4.5", Category: "Claude Code Models", Description: "Fast, low-cost execution & edits", Speed: 5, Quality: 3, Cost: 1, DefaultEffort: "low", Efforts: []string{"low", "medium", "high"}},
 			},
 			DefaultModel:  "",
 			DefaultEffort: "high",
@@ -387,9 +529,9 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 		{
 			Harness: "dsh",
 			Models: []ModelOption{
-				{ID: "", Label: "DeepSeek Default"},
-				{ID: "deepseek-reasoner", Label: "DeepSeek R1 Reasoner", Badge: "New", DefaultEffort: "high", Efforts: []string{"medium", "high"}},
-				{ID: "deepseek-chat", Label: "DeepSeek V3 Chat"},
+				{ID: "", Label: "DeepSeek Default", Category: "DeepSeek Harness Models", Description: "Active Windows host DeepSeek configuration", Speed: 4, Quality: 4, Cost: 2},
+				{ID: "deepseek-reasoner", Label: "DeepSeek R1 Reasoner", Category: "DeepSeek Harness Models", Description: "Chain-of-thought analytical reasoning", Badge: "New", Speed: 3, Quality: 5, Cost: 2, DefaultEffort: "high", Efforts: []string{"medium", "high"}},
+				{ID: "deepseek-chat", Label: "DeepSeek V3 Chat", Category: "DeepSeek Harness Models", Description: "Fast direct coding (fixed profile, no effort tiers)", Speed: 5, Quality: 4, Cost: 1},
 			},
 			DefaultModel: "",
 			Permissions: []PermissionOption{
@@ -407,10 +549,10 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 		{
 			Harness: "opencode",
 			Models: []ModelOption{
-				{ID: "", Label: "Configured Provider"},
-				{ID: "anthropic/claude-opus-4-8", Label: "Claude Opus 4.8"},
-				{ID: "anthropic/claude-sonnet-4-8", Label: "Claude Sonnet 4.8"},
-				{ID: "openai/gpt-6-astra", Label: "GPT-6-Astra"},
+				{ID: "", Label: "Configured Provider", Category: "OpenCode Providers", Description: "Uses OpenCode local provider default", Speed: 4, Quality: 4, Cost: 3},
+				{ID: "anthropic/claude-opus-4-8", Label: "Claude Opus 4.8", Category: "OpenCode Providers", Description: "Anthropic Opus via OpenCode", Speed: 2, Quality: 5, Cost: 5},
+				{ID: "anthropic/claude-sonnet-4-8", Label: "Claude Sonnet 4.8", Category: "OpenCode Providers", Description: "Anthropic Sonnet via OpenCode", Speed: 4, Quality: 4, Cost: 3},
+				{ID: "openai/gpt-6-astra", Label: "GPT-6-Astra", Category: "OpenCode Providers", Description: "OpenAI Astra via OpenCode", Speed: 2, Quality: 5, Cost: 5},
 			},
 			DefaultModel: "",
 			Permissions: []PermissionOption{
@@ -461,6 +603,22 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 	}
 }
 
+func rateCodexModel(id string) (desc string, speed, quality, cost int) {
+	s := strings.ToLower(id)
+	switch {
+	case strings.Contains(s, "astra") || strings.Contains(s, "opus"):
+		return "Frontier flagship coding & architecture", 2, 5, 5
+	case strings.Contains(s, "sol") || strings.Contains(s, "terra"):
+		return "Workhorse model for coding & everyday tasks", 4, 5, 3
+	case strings.Contains(s, "luna") || strings.Contains(s, "mini"):
+		return "Fast responses for focused iterations", 5, 4, 2
+	case strings.Contains(s, "review"):
+		return "Specialized code review & static audit", 4, 5, 3
+	default:
+		return "OpenAI Codex reasoning model", 4, 4, 3
+	}
+}
+
 func loadCodexModelsCatalog(scopes *scope.Manager) []ModelOption {
 	var paths []string
 	if scopes != nil {
@@ -490,6 +648,7 @@ func loadCodexModelsCatalog(scopes *scope.Manager) []ModelOption {
 				Slug                    string `json:"slug"`
 				ID                      string `json:"id"`
 				DisplayName             string `json:"display_name"`
+				Description             string `json:"description"`
 				DefaultReasoningLevel   string `json:"default_reasoning_level"`
 				SupportedReasoningLevel []struct {
 					Effort string `json:"effort"`
@@ -520,10 +679,19 @@ func loadCodexModelsCatalog(scopes *scope.Manager) []ModelOption {
 			if strings.HasPrefix(id, "gpt-6") {
 				badge = "New"
 			}
+			desc, spd, qual, cost := rateCodexModel(id)
+			if d := strings.TrimSpace(m.Description); d != "" {
+				desc = d
+			}
 			models = append(models, ModelOption{
 				ID:            id,
 				Label:         label,
+				Description:   desc,
+				Category:      "OpenAI Codex Models",
 				Badge:         badge,
+				Speed:         spd,
+				Quality:       qual,
+				Cost:          cost,
 				DefaultEffort: defEff,
 				Efforts:       efforts,
 			})
@@ -538,12 +706,54 @@ func loadCodexModelsCatalog(scopes *scope.Manager) []ModelOption {
 
 	// Sensible fallback when models_cache.json isn't present
 	return []ModelOption{
-		{ID: "gpt-6-astra", Label: "GPT-6-Astra", Badge: "New", DefaultEffort: "ultra", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-		{ID: "gpt-6.1-sol", Label: "GPT-6.1-Sol", Badge: "New", DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-		{ID: "gpt-6.1-terra", Label: "GPT-6.1 Terra", DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-		{ID: "gpt-6-luna", Label: "GPT-6-Luna", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
-		{ID: "codex-auto-review", Label: "Codex Auto Review", DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
+		{ID: "gpt-6-astra", Label: "GPT-6-Astra", Category: "OpenAI Codex Models", Description: "Frontier flagship coding & architecture", Badge: "New", Speed: 2, Quality: 5, Cost: 5, DefaultEffort: "ultra", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
+		{ID: "gpt-6.1-sol", Label: "GPT-6.1-Sol", Category: "OpenAI Codex Models", Description: "Latest workhorse model for coding and everyday work", Badge: "New", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
+		{ID: "gpt-6.1-terra", Label: "GPT-6.1 Terra", Category: "OpenAI Codex Models", Description: "High-capacity engineering & long-context reasoning", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
+		{ID: "gpt-6-luna", Label: "GPT-6-Luna", Category: "OpenAI Codex Models", Description: "Fast iterations and everyday coding tasks", Speed: 5, Quality: 4, Cost: 2, DefaultEffort: "medium", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
+		{ID: "codex-auto-review", Label: "Codex Auto Review", Category: "OpenAI Codex Models", Description: "Dedicated code review & regression analysis", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
 	}
+}
+
+// NormalizeCatalogEffort clamps or clears an effort string so it always matches the target model's supported tiers.
+func NormalizeCatalogEffort(cat HarnessCatalog, modelID, effort string) string {
+	targetID := strings.TrimSpace(modelID)
+	if strings.HasPrefix(targetID, "orchestrator:") {
+		targetID = strings.TrimPrefix(targetID, "orchestrator:")
+	} else if targetID == "orchestrator" {
+		targetID = "gemini-pro-orchestrator"
+	}
+
+	var matched *ModelOption
+	for i := range cat.Models {
+		m := &cat.Models[i]
+		if m.ID == targetID || m.ID == modelID {
+			matched = m
+			break
+		}
+		for j := range m.Submodels {
+			sm := &m.Submodels[j]
+			if sm.ID == targetID || sm.ID == modelID {
+				matched = sm
+				break
+			}
+		}
+		if matched != nil {
+			break
+		}
+	}
+	if matched == nil || len(matched.Efforts) == 0 {
+		return ""
+	}
+	eff := strings.ToLower(strings.TrimSpace(effort))
+	for _, allowed := range matched.Efforts {
+		if allowed == eff {
+			return eff
+		}
+	}
+	if matched.DefaultEffort != "" {
+		return matched.DefaultEffort
+	}
+	return matched.Efforts[0]
 }
 
 // ResolveAntigravityModelID maps UI model + effort selection (e.g. gemini-4-hydrogen + high)
@@ -554,7 +764,7 @@ func ResolveAntigravityModelID(model, effort string) string {
 	if strings.HasPrefix(m, "orchestrator:") {
 		m = strings.TrimPrefix(m, "orchestrator:")
 	} else if m == "orchestrator" {
-		m = "gemini-4-hydrogen"
+		m = "gemini-pro-orchestrator"
 	}
 	switch m {
 	case "", "pro":
@@ -564,12 +774,41 @@ func ResolveAntigravityModelID(model, effort string) string {
 	case "flash_lite":
 		return "gemini-3.5-flash-lite"
 	}
+	if strings.HasPrefix(m, "gemini-pro-orchestrator") {
+		return m
+	}
 	// Exact single-variant IDs or already effort-suffixed IDs pass through untouched
-	for _, sfx := range []string{"-low", "-medium", "-high", "-xhigh", "-tiered", "-lite"} {
+	for _, sfx := range []string{"-xhigh", "-high", "-medium", "-low", "-max", "-ultra", "-minimal", "-tiered", "-lite"} {
 		if strings.HasSuffix(m, sfx) && m != "gemini-4-hydrogen-tiered" {
 			return m
 		}
 	}
+
+	agModelsCacheMu.RLock()
+	cachedAvail := agModelsCacheList
+	agModelsCacheMu.RUnlock()
+	if len(cachedAvail) > 0 {
+		availSet := make(map[string]bool, len(cachedAvail))
+		hasVariant := false
+		for _, id := range cachedAvail {
+			availSet[id] = true
+			if strings.HasPrefix(id, m+"-") {
+				hasVariant = true
+			}
+		}
+		if availSet[m] && !hasVariant {
+			return m
+		}
+		if eff != "" && availSet[m+"-"+eff] {
+			return m + "-" + eff
+		}
+		for _, cand := range []string{"high", "xhigh", "medium", "low", "max"} {
+			if availSet[m+"-"+cand] {
+				return m + "-" + cand
+			}
+		}
+	}
+
 	if eff == "" {
 		eff = "high"
 	}
@@ -580,7 +819,11 @@ func ResolveAntigravityModelID(model, effort string) string {
 		return m + "-" + eff
 	}
 	if strings.HasPrefix(m, "gemini-4-") || strings.HasPrefix(m, "claude-") {
-		if eff == "xhigh" && !strings.HasPrefix(m, "gemini-4-hydrogen") {
+		allowXHigh := m == "gemini-4-hydrogen" || m == "gemini-4-neon"
+		if eff == "xhigh" && !allowXHigh {
+			eff = "high"
+		}
+		if eff != "low" && eff != "medium" && eff != "high" && eff != "xhigh" {
 			eff = "high"
 		}
 		return m + "-" + eff

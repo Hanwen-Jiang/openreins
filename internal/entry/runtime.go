@@ -330,15 +330,20 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			targetHarness, _ := val["harness"].(string)
 			chosenModel, _ := val["model"].(string)
 			chosenEffort, _ := val["effort"].(string)
+			if cat, ok := c.findCatalog(targetHarness); ok {
+				if chosenModel == "" {
+					chosenEffort = ""
+				} else {
+					chosenEffort = harness.NormalizeCatalogEffort(cat, chosenModel, chosenEffort)
+				}
+			}
 			if chatID != "" {
 				c.sessions.UpdatePrefs(chatID, func(p *feishu.ChatPrefs) {
 					if targetHarness != "" {
 						p.Harness = targetHarness
 					}
 					p.Model = chosenModel
-					if chosenEffort != "" {
-						p.Effort = chosenEffort
-					}
+					p.Effort = chosenEffort
 				})
 			}
 			label := chosenModel
@@ -845,20 +850,24 @@ func (c *HostEntryController) processFeishuMessage(
 		if strings.EqualFold(chosen, "reset") || strings.EqualFold(chosen, "default") || strings.EqualFold(chosen, "auto") {
 			chosen = ""
 		}
+		normEffort := strings.TrimSpace(plan.Effort)
+		if cat, ok := c.findCatalog(effHarness); ok {
+			if chosen == "" {
+				normEffort = ""
+			} else {
+				normEffort = harness.NormalizeCatalogEffort(cat, chosen, normEffort)
+			}
+		}
 		c.sessions.UpdatePrefs(msg.ChatID, func(p *feishu.ChatPrefs) {
 			p.Model = chosen
-			if chosen == "" && plan.Effort == "" {
-				p.Effort = ""
-			} else if plan.Effort != "" {
-				p.Effort = plan.Effort
-			}
+			p.Effort = normEffort
 		})
 		disp := chosen
 		if disp == "" {
 			disp = "Default (Harness Profile)"
 		}
-		if plan.Effort != "" {
-			disp += " · effort=" + plan.Effort
+		if normEffort != "" {
+			disp += " · effort=" + normEffort
 		}
 		replyAndLog(feishu.BuildCardV2("Model Updated", effHarness, fmt.Sprintf("Active model for this chat set to **`%s`**.", disp), "OpenReins", "green", nil))
 		return
@@ -1517,33 +1526,51 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 	}
 	sb.WriteString("\n\n")
 
-	addOption := func(id, label, defEffort string, efforts []string) {
-		canon := strings.TrimPrefix(id, "orchestrator:")
+	lastCategory := ""
+	addOption := func(opt harness.ModelOption) {
+		canon := strings.TrimPrefix(opt.ID, "orchestrator:")
 		if canon == "" || seen[canon] {
 			return
 		}
 		seen[canon] = true
+		if opt.Category != "" && opt.Category != lastCategory {
+			if lastCategory != "" {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(fmt.Sprintf("**%s**\n", opt.Category))
+			lastCategory = opt.Category
+		}
 		ids = append(ids, canon)
 		idx := len(ids)
-		effStr := ""
-		if len(efforts) > 0 {
-			effStr = " [" + strings.Join(efforts, "/") + "]"
+
+		var metaParts []string
+		isOrch := strings.HasPrefix(canon, "gemini-pro-orchestrator") || strings.Contains(strings.ToLower(opt.Category), "orchestrator")
+		if isOrch && opt.ThinkingModel != "" {
+			metaParts = append(metaParts, "_("+opt.ThinkingModel+")_ · Auto 2-Phase")
+		} else if len(opt.Efforts) > 0 {
+			metaParts = append(metaParts, "["+strings.Join(opt.Efforts, "/")+"]")
+		} else {
+			metaParts = append(metaParts, "_(Fixed tier)_")
 		}
-		sb.WriteString(fmt.Sprintf("%d. `%s` — %s%s\n", idx, canon, label, effStr))
+
+		sb.WriteString(fmt.Sprintf("%d. `%s` — **%s** %s\n", idx, canon, opt.Label, strings.Join(metaParts, " ")))
+		if isOrch && opt.Description != "" {
+			sb.WriteString(fmt.Sprintf("   ↳ %s\n", opt.Description))
+		}
 		if len(buttons) < 8 {
 			btnType := "default"
-			if canon == activeModel || id == activeModel {
+			if canon == activeModel || opt.ID == activeModel {
 				btnType = "primary"
 			}
 			buttons = append(buttons, feishu.ChoiceButton{
-				Label: fmt.Sprintf("#%d %s", idx, shortModelLabel(label)),
+				Label: fmt.Sprintf("#%d %s", idx, shortModelLabel(opt.Label)),
 				Type:  btnType,
 				Value: map[string]any{
 					"action":  "reins_select_model",
 					"chat_id": chatID,
 					"harness": targetHarness,
 					"model":   canon,
-					"effort":  defEffort,
+					"effort":  opt.DefaultEffort,
 				},
 			})
 		}
@@ -1552,16 +1579,19 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 	for _, m := range cat.Models {
 		if len(m.Submodels) > 0 {
 			for _, sm := range m.Submodels {
-				addOption(sm.ID, sm.Label, sm.DefaultEffort, sm.Efforts)
+				addOption(sm)
 			}
 			continue
 		}
 		if m.ID == "" {
-			// Profile default entry
-			sb.WriteString("0. `reset` — Default (Harness Profile)\n")
+			effStr := ""
+			if len(m.Efforts) > 0 {
+				effStr = " [" + strings.Join(m.Efforts, "/") + "]"
+			}
+			sb.WriteString(fmt.Sprintf("0. `reset` — **%s**%s\n", m.Label, effStr))
 			continue
 		}
-		addOption(m.ID, m.Label, m.DefaultEffort, m.Efforts)
+		addOption(m)
 	}
 	if len(ids) == 0 {
 		sb.WriteString("_This harness uses its host profile default model._\n")

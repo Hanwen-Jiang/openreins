@@ -31,7 +31,7 @@ import type {
   SessionSummary,
   WorkspaceRoot,
 } from "../types";
-import { ModelPicker, type ModelEffort, type PickerModel } from "./ui/model-picker-clean";
+import { HarnessModelPicker, resolveValidEffort } from "./HarnessModelPicker";
 import { Badge } from "./ui/badge-clean";
 import { Tooltip } from "./ui/tooltip-clean";
 
@@ -111,13 +111,19 @@ export const AgentComposer: React.FC<Props> = ({
     [catalogs, harness]
   );
 
-  const pickerModels: PickerModel[] = useMemo(() => toPickerModels(catalog.models), [catalog.models]);
+  const flatModels = useMemo(() => flattenCatalogModels(catalog.models), [catalog.models]);
+  const initialModel = useMemo(() => {
+    const firstId = flatModels[0]?.id ?? "";
+    const defId = catalog.default_model || firstId;
+    return flatModels.some((m) => m.id === defId) ? defId : firstId;
+  }, [flatModels, catalog.default_model]);
 
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
-  const [model, setModel] = useState(catalog.default_model || pickerModels[0]?.id || "");
-  const [thinking, setThinking] = useState(true);
-  const [effort, setEffort] = useState<ModelEffort>(clampEffort(catalog.default_effort));
+  const [model, setModel] = useState(initialModel);
+  const [effort, setEffort] = useState(() =>
+    resolveValidEffort(catalog.models, initialModel, catalog.default_effort)
+  );
   const [permMode, setPermMode] = useState(catalog.default_permission || "hitl");
   const [autoReview, setAutoReview] = useState(false);
   const [reviewerHarness, setReviewerHarness] = useState(harness === "codex" ? "claude-code" : "codex");
@@ -132,12 +138,11 @@ export const AgentComposer: React.FC<Props> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    const firstId = pickerModels[0]?.id ?? "";
+    const firstId = flatModels[0]?.id ?? "";
     const defId = catalog.default_model || firstId;
-    setModel(pickerModels.some((m) => m.id === defId) ? defId : firstId);
-    const nextEff = clampEffort(catalog.default_effort);
-    setEffort(nextEff);
-    setThinking(catalog.default_effort !== "low");
+    const nextModel = flatModels.some((m) => m.id === defId) ? defId : firstId;
+    setModel(nextModel);
+    setEffort(resolveValidEffort(catalog.models, nextModel, catalog.default_effort));
     setPermMode(catalog.default_permission || catalog.permissions[0]?.id || "hitl");
     if (catalog.locked_scope && catalog.locked_scope !== scope) {
       onChangeScope(catalog.locked_scope);
@@ -247,7 +252,7 @@ export const AgentComposer: React.FC<Props> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting || (!prompt.trim() && attachments.length === 0)) return;
-    const effectiveEffort = thinking ? effort : "low";
+    const effectiveEffort = resolveValidEffort(catalog.models, model, effort);
     await onSubmitRun({
       prompt: prompt.trim(),
       model,
@@ -598,18 +603,17 @@ export const AgentComposer: React.FC<Props> = ({
               )}
             </div>
 
-            {/* AffectUI Pro ModelPicker (opens upward, with speed/quality/cost bars + thinking effort) */}
-            {pickerModels.length > 0 && (
-              <ModelPicker
-                side="top"
-                align="start"
-                models={pickerModels}
+            {/* Dynamic Per-Model Picker (differentiated Orchestrators + exact model-specific efforts) */}
+            {catalog.models.length > 0 && (
+              <HarnessModelPicker
+                models={catalog.models}
                 value={model}
-                onChange={(id) => setModel(id)}
-                thinking={thinking}
-                onThinkingChange={(on) => setThinking(on)}
                 effort={effort}
-                onEffortChange={(eff) => setEffort(eff)}
+                onChangeModel={(nextId, nextEffort) => {
+                  setModel(nextId);
+                  setEffort(nextEffort);
+                }}
+                onChangeEffort={(nextEffort) => setEffort(nextEffort)}
               />
             )}
 
@@ -766,46 +770,19 @@ function PermIcon({ name, size }: { name: string; size: number }) {
   }
 }
 
-function clampEffort(raw?: string): ModelEffort {
-  const low = (raw || "").toLowerCase();
-  if (low === "low" || low === "medium" || low === "high") return low;
-  return "high";
-}
-
-function rateModel(id: string): { desc: string; speed?: 1 | 2 | 3 | 4 | 5; quality?: 1 | 2 | 3 | 4 | 5; cost?: 1 | 2 | 3 | 4 | 5 } {
-  const s = id.toLowerCase();
-  if (!s || s === "auto") return { desc: "Workspace profile default" };
-  if (s.includes("lite")) return { desc: "Fastest light replies", speed: 5, quality: 3, cost: 1 };
-  if (s.includes("flash") || s.includes("haiku") || s.includes("mini")) return { desc: "Quick daily tasks", speed: 5, quality: 4, cost: 2 };
-  if (s.includes("sonnet") || s.includes("hydrogen")) return { desc: "Balanced reasoning & code", speed: 4, quality: 5, cost: 3 };
-  if (s.includes("opus") || s.includes("astra") || s.includes("reasoner")) return { desc: "Deepest architecture & debug", speed: 2, quality: 5, cost: 5 };
-  return { desc: "Host model", speed: 4, quality: 4, cost: 3 };
-}
-
-function toPickerModels(models: ModelOption[]): PickerModel[] {
+function flattenCatalogModels(models: ModelOption[]): ModelOption[] {
   const seen = new Set<string>();
-  const out: PickerModel[] = [];
-
-  const pushOpt = (m: ModelOption) => {
-    const cleanId = m.id.startsWith("orchestrator:") ? m.id.slice("orchestrator:".length) : m.id;
-    if (seen.has(cleanId)) return;
-    seen.add(cleanId);
-    const meta = rateModel(cleanId);
-    out.push({
-      id: cleanId,
-      name: m.label || cleanId || "Default",
-      description: meta.desc,
-      speed: meta.speed,
-      quality: meta.quality,
-      cost: meta.cost,
-    });
+  const out: ModelOption[] = [];
+  const push = (m: ModelOption) => {
+    if (seen.has(m.id)) return;
+    seen.add(m.id);
+    out.push(m);
   };
-
   for (const m of models) {
     if (m.submodels && m.submodels.length > 0) {
-      m.submodels.forEach(pushOpt);
+      m.submodels.forEach(push);
     } else {
-      pushOpt(m);
+      push(m);
     }
   }
   return out;

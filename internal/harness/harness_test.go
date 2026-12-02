@@ -507,3 +507,125 @@ func TestOpenReinsQuestionsTagAndPipelineHelpers(t *testing.T) {
 		t.Fatalf("unexpected pipeline+workflow expansion: autoRev=%v pTxt=%q", autoRev, pTxt)
 	}
 }
+
+func TestModelCatalogOrchestratorsAndDynamicEfforts(t *testing.T) {
+	avail := []string{
+		"claude-opus-5-5-high",
+		"claude-opus-5-5-low",
+		"claude-opus-5-5-medium",
+		"claude-sonnet-5-5-high",
+		"claude-sonnet-5-5-low",
+		"claude-sonnet-5-5-medium",
+		"gemini-3.5-flash-lite",
+		"gemini-3.8-flash-tiered",
+		"gemini-4-carbon-high",
+		"gemini-4-carbon-low",
+		"gemini-4-carbon-medium",
+		"gemini-4-hydrogen-high",
+		"gemini-4-hydrogen-low",
+		"gemini-4-hydrogen-medium",
+		"gemini-4-hydrogen-tiered-high",
+		"gemini-4-hydrogen-tiered-xhigh",
+		"gemini-4-hydrogen-xhigh",
+		"gemini-4-neon-high",
+		"gemini-4-neon-low",
+		"gemini-4-neon-medium",
+		"gemini-4-neon-xhigh",
+		"gemini-pro-orchestrator",
+		"gemini-pro-orchestrator-argon",
+		"gemini-pro-orchestrator-neon",
+	}
+	models, defModel, defEffort := buildAntigravityModelCatalog(avail)
+	if defModel != "gemini-4-hydrogen" || defEffort != "high" {
+		t.Fatalf("unexpected defaults: model=%q effort=%q", defModel, defEffort)
+	}
+
+	byID := make(map[string]ModelOption, len(models))
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+
+	// 1. All 3 Orchestrator variants must have distinct labels, thinking models, descriptions, and zero effort tiers.
+	orchIDs := []string{"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon", "gemini-pro-orchestrator"}
+	seenThink := make(map[string]bool)
+	seenDesc := make(map[string]bool)
+	seenLabel := make(map[string]bool)
+	for _, oid := range orchIDs {
+		opt, ok := byID[oid]
+		if !ok {
+			t.Fatalf("missing orchestrator %q in catalog", oid)
+		}
+		if opt.Category != "Two-Phase Orchestrators" {
+			t.Fatalf("unexpected category for %q: %q", oid, opt.Category)
+		}
+		if len(opt.Efforts) != 0 {
+			t.Fatalf("expected 0 effort tiers for orchestrator %q, got %v", oid, opt.Efforts)
+		}
+		if opt.ThinkingModel == "" || seenThink[opt.ThinkingModel] {
+			t.Fatalf("non-distinct ThinkingModel for %q: %q", oid, opt.ThinkingModel)
+		}
+		if opt.Description == "" || seenDesc[opt.Description] {
+			t.Fatalf("non-distinct Description for %q: %q", oid, opt.Description)
+		}
+		if opt.Label == "" || seenLabel[opt.Label] {
+			t.Fatalf("non-distinct Label for %q: %q", oid, opt.Label)
+		}
+		seenThink[opt.ThinkingModel] = true
+		seenDesc[opt.Description] = true
+		seenLabel[opt.Label] = true
+	}
+
+	// 2. Per-model effort arrays must match exact supported tiers.
+	expectEfforts := map[string]string{
+		"gemini-4-hydrogen":        "low,medium,high,xhigh",
+		"gemini-4-neon":            "low,medium,high,xhigh",
+		"gemini-4-hydrogen-tiered": "high,xhigh",
+		"gemini-4-carbon":          "low,medium,high",
+		"claude-opus-5-5":          "low,medium,high",
+		"gemini-3.8-flash-tiered":  "",
+		"gemini-3.5-flash-lite":    "",
+	}
+	for mid, want := range expectEfforts {
+		opt, ok := byID[mid]
+		if !ok {
+			t.Fatalf("missing model %q", mid)
+		}
+		if got := strings.Join(opt.Efforts, ","); got != want {
+			t.Fatalf("model %q efforts=%q, want %q", mid, got, want)
+		}
+	}
+
+	// 3. NormalizeCatalogEffort must clamp or clear stale efforts cleanly.
+	cat := HarnessCatalog{Harness: "antigravity", Models: models}
+	if got := NormalizeCatalogEffort(cat, "gemini-4-hydrogen-tiered", "low"); got != "high" {
+		t.Fatalf("NormalizeCatalogEffort tiered(low)=%q, want high", got)
+	}
+	if got := NormalizeCatalogEffort(cat, "gemini-4-neon", "xhigh"); got != "xhigh" {
+		t.Fatalf("NormalizeCatalogEffort neon(xhigh)=%q, want xhigh", got)
+	}
+	if got := NormalizeCatalogEffort(cat, "gemini-pro-orchestrator-neon", "high"); got != "" {
+		t.Fatalf("NormalizeCatalogEffort orchestrator(high)=%q, want empty", got)
+	}
+	if got := NormalizeCatalogEffort(cat, "gemini-3.5-flash-lite", "high"); got != "" {
+		t.Fatalf("NormalizeCatalogEffort flash-lite(high)=%q, want empty", got)
+	}
+
+	// 4. ResolveAntigravityModelID exact mapping.
+	cases := []struct {
+		model, effort, want string
+	}{
+		{"gemini-4-neon", "xhigh", "gemini-4-neon-xhigh"},
+		{"gemini-4-hydrogen-tiered", "low", "gemini-4-hydrogen-tiered-high"},
+		{"gemini-4-carbon", "xhigh", "gemini-4-carbon-high"},
+		{"gemini-pro-orchestrator-neon", "high", "gemini-pro-orchestrator-neon"},
+		{"gemini-pro-orchestrator-argon", "", "gemini-pro-orchestrator-argon"},
+		{"gemini-pro-orchestrator", "", "gemini-pro-orchestrator"},
+		{"gemini-3.8-flash-tiered", "high", "gemini-3.8-flash-tiered"},
+		{"gemini-3.5-flash-lite", "low", "gemini-3.5-flash-lite"},
+	}
+	for _, tc := range cases {
+		if got := ResolveAntigravityModelID(tc.model, tc.effort); got != tc.want {
+			t.Fatalf("ResolveAntigravityModelID(%q, %q) = %q, want %q", tc.model, tc.effort, got, tc.want)
+		}
+	}
+}

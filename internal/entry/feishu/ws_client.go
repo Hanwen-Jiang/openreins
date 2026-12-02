@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -199,6 +201,11 @@ type wsResponse struct {
 
 // RunWSClient maintains an outbound Feishu WebSocket long-connection without requiring a public IP.
 func RunWSClient(ctx context.Context, appID, appSecret string, handler WSHandler) error {
+	return RunWSClientWithHooks(ctx, appID, appSecret, nil, handler)
+}
+
+// RunWSClientWithHooks maintains an outbound Feishu WebSocket long-connection and invokes onConnect after each dial.
+func RunWSClientWithHooks(ctx context.Context, appID, appSecret string, onConnect func(context.Context), handler WSHandler) error {
 	backoff := 2 * time.Second
 	for {
 		if ctx.Err() != nil {
@@ -206,18 +213,26 @@ func RunWSClient(ctx context.Context, appID, appSecret string, handler WSHandler
 		}
 		wsURL, serviceID, pingSec, err := fetchWSEndpoint(ctx, appID, appSecret)
 		if err != nil {
+			log.Printf("feishu ws: endpoint error (%v), retrying in %s", err, backoff)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(backoff):
-				if backoff < 30*time.Second {
+				if backoff < 20*time.Second {
 					backoff *= 2
 				}
 				continue
 			}
 		}
 		backoff = 2 * time.Second
-		_ = serveFeishuWS(ctx, wsURL, serviceID, pingSec, handler)
+		if serr := serveFeishuWS(ctx, wsURL, serviceID, pingSec, onConnect, handler); serr != nil && ctx.Err() == nil {
+			log.Printf("feishu ws: connection closed (%v), reconnecting", serr)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(1 * time.Second):
+			}
+		}
 	}
 }
 
@@ -268,48 +283,73 @@ func fetchWSEndpoint(ctx context.Context, appID, appSecret string) (string, int3
 	return out.Data.URL, serviceID, pingSec, nil
 }
 
-func serveFeishuWS(ctx context.Context, wsURL string, serviceID int32, pingSec int, handler WSHandler) error {
+func serveFeishuWS(ctx context.Context, wsURL string, serviceID int32, pingSec int, onConnect func(context.Context), handler WSHandler) error {
 	conn, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
 		return err
 	}
 	conn.SetReadLimit(8 * 1024 * 1024)
-	defer conn.Close(websocket.StatusNormalClosure, "bye")
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer func() {
+		connCancel()
+		_ = conn.Close(websocket.StatusNormalClosure, "bye")
+	}()
+	log.Printf("feishu ws: connected service_id=%d", serviceID)
+	if onConnect != nil {
+		go onConnect(connCtx)
+	}
 
 	var writeMu sync.Mutex
 	sendFrame := func(fr Frame) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		wctx, cancel := context.WithTimeout(connCtx, 10*time.Second)
 		defer cancel()
 		return conn.Write(wctx, websocket.MessageBinary, MarshalFrame(fr))
 	}
 
-	pingTicker := time.NewTicker(time.Duration(pingSec) * time.Second)
+	pingInterval := min(max(pingSec, 15), 30)
+	var lastRecvUnix atomic.Int64
+	lastRecvUnix.Store(time.Now().Unix())
+	watchdogThreshold := int64(pingInterval*2 + 20)
+
+	pingTicker := time.NewTicker(time.Duration(pingInterval) * time.Second)
 	defer pingTicker.Stop()
 	go func() {
 		var seq uint64 = 1
 		for {
 			select {
-			case <-ctx.Done():
+			case <-connCtx.Done():
 				return
 			case <-pingTicker.C:
+				if idle := time.Now().Unix() - lastRecvUnix.Load(); idle > watchdogThreshold {
+					log.Printf("feishu ws: read watchdog timeout (%ds idle), resetting socket", idle)
+					connCancel()
+					_ = conn.CloseNow()
+					return
+				}
 				seq++
-				_ = sendFrame(Frame{
+				if perr := sendFrame(Frame{
 					SeqID:   seq,
 					Service: serviceID,
 					Method:  0,
 					Headers: []FrameHeader{{Key: "type", Value: "ping"}},
-				})
+				}); perr != nil {
+					log.Printf("feishu ws: ping write error (%v), resetting socket", perr)
+					connCancel()
+					_ = conn.CloseNow()
+					return
+				}
 			}
 		}
 	}()
 
 	for {
-		_, data, err := conn.Read(ctx)
+		_, data, err := conn.Read(connCtx)
 		if err != nil {
 			return err
 		}
+		lastRecvUnix.Store(time.Now().Unix())
 		fr, ferr := UnmarshalFrame(data)
 		if ferr != nil {
 			continue

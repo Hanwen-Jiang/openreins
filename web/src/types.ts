@@ -189,6 +189,7 @@ export interface ActiveRun {
   root_id?: string;
   sub_path?: string;
   session_id: string;
+  cwd?: string;
   status: string;
   events: TranscriptEvent[];
   started_at: number;
@@ -207,6 +208,7 @@ export interface LiveHarnessEvent {
   harness: string;
   scope: string;
   session_id: string;
+  cwd?: string;
   status?: string;
   event: TranscriptEvent;
   pipeline_role?: "" | "writer" | "reviewer" | "fixer";

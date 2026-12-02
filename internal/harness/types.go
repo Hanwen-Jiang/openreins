@@ -116,6 +116,7 @@ type LiveEvent struct {
 	Harness         string          `json:"harness"`
 	Scope           string          `json:"scope"`
 	SessionID       string          `json:"session_id"`
+	CWD             string          `json:"cwd,omitempty"`
 	Status          string          `json:"status,omitempty"` // "running" | "waiting_approval" | "completed" | "cancelled" | "error"
 	Event           TranscriptEvent `json:"event"`
 	PipelineRole    string          `json:"pipeline_role,omitempty"`

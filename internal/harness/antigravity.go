@@ -108,6 +108,7 @@ var (
 	agDBCacheMtime int64
 	agDBCacheRows  map[string]agDBRow
 	agPathExtract  = regexp.MustCompile(`(/mnt/[a-zA-Z]/[^\s"'` + "`" + `<>\\),;]+|/home/[^\s"'` + "`" + `<>\\),;]+|[A-Za-z]:[/\\][^\s"'` + "`" + `<>),;]+)`)
+	agBgTaskIDRe   = regexp.MustCompile(`task id:\s*(\S+/task-\d+)`)
 )
 
 func loadAGSummariesDB(ctx context.Context, home string) map[string]agDBRow {
@@ -180,21 +181,45 @@ print(json.dumps(rows))`
 	return out
 }
 
-func decodeAGWorkspaceURIs(raw string, scopes *scope.Manager) string {
+func decodeAGAllWorkspaceURIs(raw string, scopes *scope.Manager) []string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return ""
+		return nil
 	}
 	var uris []string
 	if json.Unmarshal([]byte(raw), &uris) != nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool, len(uris))
+	for _, u := range uris {
+		if n := normalizeWorkspaceURIOrPath(u, scopes); n != "" && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func pickPreferredAGWorkspaceURI(uris []string) string {
+	if len(uris) == 0 {
 		return ""
 	}
 	for _, u := range uris {
-		if n := normalizeWorkspaceURIOrPath(u, scopes); n != "" {
-			return n
+		if strings.HasPrefix(strings.ToLower(u), "/mnt/") {
+			return u
 		}
 	}
-	return ""
+	for _, u := range uris {
+		if !strings.HasPrefix(u, "/home/") {
+			return u
+		}
+	}
+	return uris[0]
+}
+
+func decodeAGWorkspaceURIs(raw string, scopes *scope.Manager) string {
+	return pickPreferredAGWorkspaceURI(decodeAGAllWorkspaceURIs(raw, scopes))
 }
 
 func normalizeWorkspaceURIOrPath(raw string, scopes *scope.Manager) string {
@@ -265,6 +290,7 @@ func (a *antigravityAdapter) ListSessions(ctx context.Context, scopes *scope.Man
 		state      string
 		isSubagent bool
 	}{}
+	parentRunningSub := map[string]bool{}
 	if dm, derr := discoverAGDaemon(home); derr == nil {
 		var lsOut struct {
 			Conversations []struct {
@@ -291,6 +317,12 @@ func (a *antigravityAdapter) ListSessions(ctx context.Context, scopes *scope.Man
 				st := "idle"
 				if c.State.RunState == "RUN_STATE_RUNNING" {
 					st = "running"
+					if p := strings.TrimSpace(c.Metadata.ParentConversationID); p != "" && p != c.ID {
+						parentRunningSub[p] = true
+					}
+					if r := strings.TrimSpace(c.Metadata.RootConversationID); r != "" && r != c.ID {
+						parentRunningSub[r] = true
+					}
 				}
 				isSub := c.Metadata.ParentConversationID != "" || (c.Metadata.RootConversationID != "" && c.Metadata.RootConversationID != c.ID)
 				liveStates[c.ID] = struct {
@@ -318,14 +350,16 @@ func (a *antigravityAdapter) ListSessions(ctx context.Context, scopes *scope.Man
 		if hasLS {
 			title = ls.title
 		}
+		var dbURIs []string
 		if hasDB {
 			if title == "" {
 				title = strings.TrimSpace(dbRow.Title)
 			}
-			cwd = decodeAGWorkspaceURIs(dbRow.WorkspaceURIs, scopes)
+			dbURIs = decodeAGAllWorkspaceURIs(dbRow.WorkspaceURIs, scopes)
+			cwd = pickPreferredAGWorkspaceURI(dbURIs)
 		}
 
-		if title == "" || cwd == "" || !hasDB {
+		if title == "" || cwd == "" || !hasDB || len(dbURIs) > 1 {
 			tTitle, tCWD, isSub := extractAGMetaFromTranscript(c.tpath, scopes)
 			if isSub {
 				continue
@@ -333,14 +367,32 @@ func (a *antigravityAdapter) ListSessions(ctx context.Context, scopes *scope.Man
 			if title == "" {
 				title = tTitle
 			}
-			if cwd == "" {
-				cwd = tCWD
+			if tCWD != "" {
+				if cwd == "" {
+					cwd = tCWD
+				} else {
+					lt := strings.ToLower(tCWD)
+					for _, u := range dbURIs {
+						lu := strings.ToLower(u)
+						if strings.EqualFold(lt, lu) || strings.HasPrefix(lt, lu+"/") {
+							cwd = tCWD
+							break
+						}
+					}
+				}
 			}
 		}
 
 		status := "idle"
 		if hasLS {
 			status = ls.state
+		}
+		if status != "running" {
+			if parentRunningSub[c.cid] {
+				status = "running"
+			} else if hasExec, hasSched := inspectAGBackgroundActivity(home, c.cid); hasExec || hasSched {
+				status = "running"
+			}
 		}
 		// Skip empty 0-prompt shell sessions unless currently active
 		if strings.TrimSpace(title) == "" && status != "running" {
@@ -829,8 +881,19 @@ func (a *antigravityAdapter) StartRun(
 					curSawRunning := sawRunning
 					stateMu.Unlock()
 					_, sawModelStep, lastHasTools := inspectAGStepProgress(home, convID, curStartStep)
+					hasExecBg, _ := inspectAGBackgroundActivity(home, convID)
+					hasBgSub := false
+					if runState == "RUN_STATE_IDLE" && !hasExecBg {
+						hasBgSub = hasAGRunningSubagent(runCtx, dm, convID)
+					}
+					if runState == "RUN_STATE_IDLE" && (hasExecBg || hasBgSub) {
+						lastActivity = time.Now()
+						stateMu.Lock()
+						idleStreak = 0
+						stateMu.Unlock()
+					}
 
-					if runState == "RUN_STATE_IDLE" && !isResuming && !orPending && !askPending && (sawModelStep || (curSawRunning && (sentCount > curBaseline || curIdleStreak >= 4))) {
+					if runState == "RUN_STATE_IDLE" && !hasExecBg && !hasBgSub && !isResuming && !orPending && !askPending && (sawModelStep || (curSawRunning && (sentCount > curBaseline || curIdleStreak >= 4))) {
 						curIdleStreak++
 						reqStreak := 1
 						if lastHasTools {
@@ -851,7 +914,12 @@ func (a *antigravityAdapter) StartRun(
 							stillIdle := dm.call(runCtx, "GetConversation", map[string]any{"conversationId": convID}, &stChk) == nil && stChk.State.RunState == "RUN_STATE_IDLE"
 							_, _, _, orAfter := inspectAGOpenReinsQuestion(home, convID)
 							_, _, _, askAfter := inspectAGPendingQuestion(home, convID)
-							if !stillIdle || orAfter || askAfter {
+							afterExecBg, _ := inspectAGBackgroundActivity(home, convID)
+							afterBgSub := false
+							if stillIdle && !afterExecBg {
+								afterBgSub = hasAGRunningSubagent(runCtx, dm, convID)
+							}
+							if !stillIdle || orAfter || askAfter || afterExecBg || afterBgSub {
 								stateMu.Lock()
 								idleStreak = 0
 								stateMu.Unlock()
@@ -928,6 +996,16 @@ func extractAGMetaFromTranscript(tpath string, scopes *scope.Manager) (title, cw
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 32*1024), 4*1024*1024)
 
+	considerPath := func(raw string) {
+		p := extractAGPathHint(raw, scopes)
+		if p == "" {
+			return
+		}
+		if cwd == "" || (!strings.HasPrefix(strings.ToLower(cwd), "/mnt/") && strings.HasPrefix(strings.ToLower(p), "/mnt/")) {
+			cwd = p
+		}
+	}
+
 	firstIsSystem := false
 	hasUserInput := false
 	for i := 0; i < 40 && sc.Scan(); i++ {
@@ -948,10 +1026,8 @@ func extractAGMetaFromTranscript(tpath string, scopes *scope.Manager) (title, cw
 					title = truncateStr(strings.ReplaceAll(body, "\n", " "), 80)
 				}
 			}
-			if cwd == "" {
-				cwd = extractAGPathHint(raw, scopes)
-			}
-		} else if tp == "PLANNER_RESPONSE" && cwd == "" {
+			considerPath(raw)
+		} else if tp == "PLANNER_RESPONSE" {
 			if tcalls, ok := obj["tool_calls"].([]any); ok {
 				for _, tc := range tcalls {
 					if m, ok := tc.(map[string]any); ok {
@@ -959,22 +1035,86 @@ func extractAGMetaFromTranscript(tpath string, scopes *scope.Manager) (title, cw
 						if args == "" {
 							args = formatAGToolArgs(m["arguments"])
 						}
-						if p := extractAGPathHint(args, scopes); p != "" {
-							cwd = p
-							break
-						}
+						considerPath(args)
 					}
 				}
 			}
 		}
-		if hasUserInput && title != "" && cwd != "" {
+		if hasUserInput && title != "" && strings.HasPrefix(strings.ToLower(cwd), "/mnt/") {
 			break
 		}
 	}
 	if firstIsSystem && !hasUserInput {
 		isSubagent = true
 	}
+	if !isSubagent && (cwd == "" || !strings.HasPrefix(strings.ToLower(cwd), "/mnt/")) {
+		if st, serr := f.Stat(); serr == nil && st.Size() > 0 {
+			offset := st.Size() - 65536
+			if offset < 0 {
+				offset = 0
+			}
+			if _, serr := f.Seek(offset, io.SeekStart); serr == nil {
+				tsc := bufio.NewScanner(f)
+				tsc.Buffer(make([]byte, 32*1024), 4*1024*1024)
+				if offset > 0 {
+					tsc.Scan()
+				}
+				for tsc.Scan() {
+					ln := tsc.Bytes()
+					if !bytes.Contains(ln, []byte(`"PLANNER_RESPONSE"`)) && !bytes.Contains(ln, []byte(`"USER_INPUT"`)) {
+						continue
+					}
+					var obj map[string]any
+					if json.Unmarshal(ln, &obj) != nil {
+						continue
+					}
+					if strVal(obj["type"]) == "PLANNER_RESPONSE" {
+						if tcalls, ok := obj["tool_calls"].([]any); ok {
+							for _, tc := range tcalls {
+								if m, ok := tc.(map[string]any); ok {
+									args := formatAGToolArgs(m["args"])
+									if args == "" {
+										args = formatAGToolArgs(m["arguments"])
+									}
+									considerPath(args)
+								}
+							}
+						}
+					} else {
+						considerPath(strVal(obj["content"]))
+					}
+				}
+			}
+		}
+	}
+	if cwd != "" {
+		cwd = collapseToAGProjectDir(cwd)
+	}
 	return title, cwd, isSubagent
+}
+
+func collapseToAGProjectDir(p string) string {
+	cur := filepath.Clean(strings.TrimSpace(p))
+	for depth := 0; depth < 3; depth++ {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return cur
+		}
+		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
+			return cur
+		}
+		if _, err := os.Stat(filepath.Join(cur, "pyproject.toml")); err == nil {
+			return cur
+		}
+		if _, err := os.Stat(filepath.Join(cur, "package.json")); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || parent == "/" || parent == "/mnt" || len(strings.Split(strings.TrimPrefix(parent, "/"), "/")) <= 3 {
+			break
+		}
+		cur = parent
+	}
+	return filepath.Clean(strings.TrimSpace(p))
 }
 
 func extractAGPathHint(raw string, scopes *scope.Manager) string {
@@ -1312,4 +1452,241 @@ func inspectAGPendingQuestion(home, convID string) (int, []QuestionItem, string,
 		}
 	}
 	return -1, nil, "", false
+}
+
+type agBgTaskMeta struct {
+	isDaemon       bool
+	isLongSchedule bool
+}
+
+func agToolArgStr(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	}
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var unq string
+		if json.Unmarshal([]byte(s), &unq) == nil {
+			s = strings.TrimSpace(unq)
+		}
+	}
+	return s
+}
+
+func agToolArgBool(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return false
+	}
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return strings.EqualFold(agToolArgStr(m, key), "true")
+}
+
+func agToolArgInt(m map[string]any, key string) int64 {
+	if m == nil {
+		return 0
+	}
+	if n, ok := asInt(m[key]); ok {
+		return int64(n)
+	}
+	s := agToolArgStr(m, key)
+	if s == "" {
+		return 0
+	}
+	var val int64
+	_ = json.Unmarshal([]byte(s), &val)
+	return val
+}
+
+func inspectAGBackgroundActivity(home, convID string) (hasExecBgTask bool, hasScheduleBgTask bool) {
+	resolvedID := resolveAGConversationID(home, convID)
+	if resolvedID == "" {
+		return false, false
+	}
+	tpath := filepath.Join(home, ".gemini", "antigravity", "brain", filepath.Base(resolvedID), ".system_generated", "logs", "transcript.jsonl")
+	return inspectAGBackgroundActivityFile(tpath, time.Now().Unix())
+}
+
+func inspectAGBackgroundActivityFile(tpath string, nowUnix int64) (hasExecBgTask bool, hasScheduleBgTask bool) {
+	f, err := os.Open(tpath)
+	if err != nil {
+		return false, false
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+
+	stepCallMeta := map[int]agBgTaskMeta{}
+	activeTasks := map[string]agBgTaskMeta{}
+
+	for sc.Scan() {
+		raw := sc.Bytes()
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		if !bytes.Contains(raw, []byte(`"PLANNER_RESPONSE"`)) &&
+			!bytes.Contains(raw, []byte(`"RUNNING"`)) &&
+			!bytes.Contains(raw, []byte(`"SYSTEM_MESSAGE"`)) &&
+			!bytes.Contains(raw, []byte(`currently running`)) {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		tp := strVal(obj["type"])
+		si, _ := asInt(obj["step_index"])
+		status := strVal(obj["status"])
+
+		switch tp {
+		case "PLANNER_RESPONSE":
+			tcalls, ok := obj["tool_calls"].([]any)
+			if !ok {
+				continue
+			}
+			for k, tc := range tcalls {
+				m, ok := tc.(map[string]any)
+				if !ok {
+					continue
+				}
+				toolName := strVal(m["name"])
+				argsMap, _ := m["args"].(map[string]any)
+				if argsMap == nil {
+					argsMap, _ = m["arguments"].(map[string]any)
+				}
+				meta := agBgTaskMeta{}
+				if toolName == "run_command" && agToolArgBool(argsMap, "IsDaemon") {
+					meta.isDaemon = true
+				}
+				if toolName == "schedule" {
+					if agToolArgStr(argsMap, "CronExpression") != "" || agToolArgInt(argsMap, "DurationSeconds") > 120 {
+						meta.isLongSchedule = true
+					}
+					if agToolArgBool(argsMap, "IsDaemon") {
+						meta.isDaemon = true
+					}
+				}
+				stepCallMeta[si+1+k] = meta
+				if toolName == "manage_task" && agToolArgStr(argsMap, "Action") == "kill" {
+					if tid := agToolArgStr(argsMap, "TaskId"); tid != "" {
+						delete(activeTasks, tid)
+					}
+				}
+			}
+
+		case "GENERIC":
+			content := strVal(obj["content"])
+			if status == "RUNNING" {
+				m := agBgTaskIDRe.FindStringSubmatch(content)
+				if len(m) < 2 {
+					continue
+				}
+				tid := strings.TrimSpace(m[1])
+				ts := parseTimestampUnix(strVal(obj["created_at"]))
+				if ts > 0 && nowUnix-ts > 12*3600 {
+					continue
+				}
+				meta := stepCallMeta[si]
+				if !meta.isDaemon {
+					activeTasks[tid] = meta
+				}
+			} else if status == "DONE" {
+				if strings.Contains(content, "You have no background tasks currently running") ||
+					strings.Contains(content, "0 background task(s) currently running") {
+					clear(activeTasks)
+					continue
+				}
+				if idx := strings.Index(content, "background task(s) currently running:"); idx >= 0 {
+					tail := content[idx:]
+					l := strings.IndexByte(tail, '[')
+					r := strings.LastIndexByte(tail, ']')
+					if l >= 0 && r > l {
+						var items []struct {
+							TaskID   string `json:"taskId"`
+							ToolName string `json:"toolName"`
+							IsDaemon bool   `json:"isDaemon"`
+						}
+						if json.Unmarshal([]byte(tail[l:r+1]), &items) == nil {
+							next := make(map[string]agBgTaskMeta, len(items))
+							for _, it := range items {
+								if it.TaskID == "" || it.IsDaemon {
+									continue
+								}
+								if prev, ok := activeTasks[it.TaskID]; ok {
+									next[it.TaskID] = prev
+								} else {
+									next[it.TaskID] = agBgTaskMeta{isLongSchedule: it.ToolName == "schedule"}
+								}
+							}
+							activeTasks = next
+						}
+					}
+				}
+			}
+
+		case "SYSTEM_MESSAGE":
+			if len(activeTasks) == 0 {
+				continue
+			}
+			content := strVal(obj["content"])
+			for tid := range activeTasks {
+				if strings.Contains(content, "sender="+tid) || strings.Contains(content, `Task id "`+tid+`"`) {
+					delete(activeTasks, tid)
+				}
+			}
+		}
+	}
+
+	for _, meta := range activeTasks {
+		if meta.isLongSchedule {
+			hasScheduleBgTask = true
+		} else {
+			hasExecBgTask = true
+		}
+	}
+	return hasExecBgTask, hasScheduleBgTask
+}
+
+func hasAGRunningSubagent(ctx context.Context, dm agDaemon, convID string) bool {
+	if convID == "" {
+		return false
+	}
+	var lsOut struct {
+		Conversations []struct {
+			ID       string `json:"id"`
+			Metadata struct {
+				ParentConversationID string `json:"parentConversationId"`
+				RootConversationID   string `json:"rootConversationId"`
+			} `json:"metadata"`
+			State struct {
+				RunState string `json:"runState"`
+			} `json:"state"`
+		} `json:"conversations"`
+	}
+	if dm.call(ctx, "ListConversations", map[string]any{"pageSize": 80, "includeArchived": false}, &lsOut) != nil {
+		return false
+	}
+	for _, c := range lsOut.Conversations {
+		if c.ID == convID || c.State.RunState != "RUN_STATE_RUNNING" {
+			continue
+		}
+		if c.Metadata.ParentConversationID == convID || c.Metadata.RootConversationID == convID {
+			return true
+		}
+	}
+	return false
 }

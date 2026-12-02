@@ -50,6 +50,10 @@ type HostEntryController struct {
 
 	mu      sync.Mutex
 	wsLoops map[string]context.CancelFunc
+	wsSpecs map[string]feishu.CachedWSConfig
+
+	catchUpMu     sync.Mutex
+	catchUpWarned map[string]bool
 
 	seenMu  sync.Mutex
 	seenIDs map[string]time.Time
@@ -65,15 +69,35 @@ type HostEntryController struct {
 }
 
 func NewHostEntryController(hm *harness.Manager, sessionStorePath string) *HostEntryController {
-	return &HostEntryController{
+	c := &HostEntryController{
 		harnessMgr:     hm,
 		sessions:       feishu.NewSessionStore(sessionStorePath),
 		wsLoops:        make(map[string]context.CancelFunc),
+		wsSpecs:        make(map[string]feishu.CachedWSConfig),
+		catchUpWarned:  make(map[string]bool),
 		seenIDs:        make(map[string]time.Time),
 		chatQuestions:  make(map[string]pendingChatQuestion),
 		reviews:        make(map[string]reviewRecord),
 		activeWatchers: make(map[string]*activeFeishuWatch),
 	}
+	for _, cfg := range c.sessions.ListWSConfigs() {
+		if cfg.Enabled && cfg.AppID != "" && cfg.AppSecret != "" {
+			cfgCopy := cfg
+			go c.syncFeishuWS(
+				cfgCopy.ConnectionID,
+				cfgCopy.Enabled,
+				cfgCopy.AppID,
+				cfgCopy.AppSecret,
+				cfgCopy.RootID,
+				cfgCopy.Scope,
+				cfgCopy.Harness,
+				cfgCopy.Model,
+				cfgCopy.AllowedChats,
+				cfgCopy.LivingDoc,
+			)
+		}
+	}
+	return c
 }
 
 func (c *HostEntryController) setPendingChatQuestion(chatID, approvalID, cardMsgID string) {
@@ -225,40 +249,169 @@ func (c *HostEntryController) dispatchToHarness(ctx context.Context, conn Connec
 	}, nil
 }
 
+func parseAllowedChats(allowedChats string) map[string]bool {
+	if strings.TrimSpace(allowedChats) == "" {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, item := range strings.Split(allowedChats, ",") {
+		if id := strings.TrimSpace(item); id != "" {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 func (c *HostEntryController) syncFeishuWS(connID string, enabled bool, appID, appSecret, rootID, scopeName, defaultHarness, model, allowedChats, livingDoc string) {
+	spec := feishu.CachedWSConfig{
+		ConnectionID: connID,
+		Enabled:      enabled,
+		AppID:        strings.TrimSpace(appID),
+		AppSecret:    strings.TrimSpace(appSecret),
+		RootID:       rootID,
+		Scope:        scopeName,
+		Harness:      defaultHarness,
+		Model:        model,
+		AllowedChats: allowedChats,
+		LivingDoc:    livingDoc,
+	}
+	chatAllow := parseAllowedChats(allowedChats)
+
 	c.mu.Lock()
+	if !enabled || spec.AppID == "" || spec.AppSecret == "" {
+		if cancel, ok := c.wsLoops[connID]; ok {
+			cancel()
+			delete(c.wsLoops, connID)
+		}
+		delete(c.wsSpecs, connID)
+		c.mu.Unlock()
+		if !enabled {
+			c.sessions.RemoveWSConfig(connID)
+		}
+		return
+	}
+	if prevSpec, ok := c.wsSpecs[connID]; ok && prevSpec == spec {
+		if _, running := c.wsLoops[connID]; running {
+			c.mu.Unlock()
+			client := feishu.NewClient(spec.AppID, spec.AppSecret)
+			go func() {
+				cctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				c.catchUpMissedMessages(cctx, client, rootID, scopeName, defaultHarness, model, chatAllow, livingDoc)
+			}()
+			return
+		}
+	}
 	if cancel, ok := c.wsLoops[connID]; ok {
 		cancel()
 		delete(c.wsLoops, connID)
 	}
-	if !enabled || strings.TrimSpace(appID) == "" || strings.TrimSpace(appSecret) == "" {
-		c.mu.Unlock()
-		return
-	}
 	wctx, cancel := context.WithCancel(context.Background())
 	c.wsLoops[connID] = cancel
+	c.wsSpecs[connID] = spec
 	c.mu.Unlock()
 
-	var chatAllow map[string]bool
-	if strings.TrimSpace(allowedChats) != "" {
-		chatAllow = make(map[string]bool)
-		for _, item := range strings.Split(allowedChats, ",") {
-			if id := strings.TrimSpace(item); id != "" {
-				chatAllow[id] = true
-			}
+	c.sessions.UpsertWSConfig(spec)
+	log.Printf("feishu ws: starting outbound loop conn=%s harness=%s root=%s", connID, defaultHarness, rootID)
+	client := feishu.NewClient(spec.AppID, spec.AppSecret)
+
+	var catchMu sync.Mutex
+	runCatchUp := func(parentCtx context.Context) {
+		if !catchMu.TryLock() {
+			return
 		}
+		defer catchMu.Unlock()
+		cctx, ccancel := context.WithTimeout(parentCtx, 25*time.Second)
+		defer ccancel()
+		c.catchUpMissedMessages(cctx, client, rootID, scopeName, defaultHarness, model, chatAllow, livingDoc)
 	}
 
-	log.Printf("feishu ws: starting outbound loop conn=%s harness=%s root=%s", connID, defaultHarness, rootID)
-	client := feishu.NewClient(appID, appSecret)
 	go func() {
-		err := feishu.RunWSClient(wctx, appID, appSecret, func(hctx context.Context, msgType string, payload []byte) ([]byte, error) {
+		tk := time.NewTicker(45 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-wctx.Done():
+				return
+			case <-tk.C:
+				runCatchUp(wctx)
+			}
+		}
+	}()
+
+	go func() {
+		err := feishu.RunWSClientWithHooks(wctx, spec.AppID, spec.AppSecret, func(connCtx context.Context) {
+			runCatchUp(connCtx)
+		}, func(hctx context.Context, msgType string, payload []byte) ([]byte, error) {
 			return c.handleFeishuWSPayload(hctx, client, rootID, scopeName, defaultHarness, model, chatAllow, livingDoc, msgType, payload)
 		})
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("feishu ws: stopped conn=%s err=%v", connID, err)
 		}
 	}()
+}
+
+func (c *HostEntryController) catchUpMissedMessages(
+	ctx context.Context,
+	client *feishu.Client,
+	defaultRootID, defaultScope, defaultHarness, defaultModel string,
+	chatAllow map[string]bool,
+	livingDoc string,
+) {
+	now := time.Now().Unix()
+	for _, chatID := range c.sessions.ListSyncChatIDs() {
+		if ctx.Err() != nil {
+			return
+		}
+		if len(chatAllow) > 0 && !chatAllow[chatID] && !c.sessions.IsBoundProjectChat(chatID) {
+			continue
+		}
+		start := c.sessions.GetChatWatermark(chatID)
+		if start <= 0 {
+			start = now - 180
+		} else if now-start > 900 {
+			start = now - 900
+		}
+		items, err := client.ListChatMessages(ctx, chatID, start, 20)
+		if err != nil {
+			c.catchUpMu.Lock()
+			if !c.catchUpWarned[chatID] {
+				c.catchUpWarned[chatID] = true
+				log.Printf("feishu catch-up: skipped chat=%s err=%v", chatID, err)
+			}
+			c.catchUpMu.Unlock()
+			continue
+		}
+		for _, it := range items {
+			if it.CreateTimeSec > 0 {
+				c.sessions.AdvanceChatWatermark(chatID, it.CreateTimeSec)
+			}
+			if it.Deleted || it.MessageID == "" || !strings.EqualFold(it.SenderType, "user") {
+				continue
+			}
+			if !c.markSeen(it.MessageID) || !c.sessions.MarkSeenMessage(it.MessageID, now) {
+				continue
+			}
+			msg := feishuIncomingMessage{
+				MessageID:   it.MessageID,
+				ParentID:    it.ParentID,
+				RootID:      it.RootID,
+				ThreadID:    it.ThreadID,
+				ChatID:      firstString(it.ChatID, chatID),
+				ChatType:    "group",
+				MessageType: it.MessageType,
+				Content:     it.Content,
+				Mentions:    it.Mentions,
+			}
+			senderID := it.SenderID
+			log.Printf("feishu catch-up: recovered missed message msg=%s chat=%s", it.MessageID, msg.ChatID)
+			go func(inMsg feishuIncomingMessage, sOpenID string) {
+				mctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				defer cancel()
+				c.processFeishuMessage(mctx, client, defaultRootID, defaultScope, defaultHarness, defaultModel, livingDoc, inMsg, sOpenID)
+			}(msg, senderID)
+		}
+	}
 }
 
 type feishuIncomingMessage struct {
@@ -725,9 +878,13 @@ func (c *HostEntryController) handleFeishuWSPayload(
 	if len(chatAllow) > 0 && !chatAllow[msg.ChatID] && !c.sessions.IsBoundProjectChat(msg.ChatID) {
 		return nil, nil
 	}
+	nowUnix := time.Now().Unix()
 	dedupKey := firstString(msg.MessageID, ev.Header.EventID)
-	if !c.markSeen(dedupKey) {
+	if !c.markSeen(dedupKey) || (msg.MessageID != "" && !c.sessions.MarkSeenMessage(msg.MessageID, nowUnix)) {
 		return nil, nil
+	}
+	if msg.ChatID != "" {
+		c.sessions.AdvanceChatWatermark(msg.ChatID, nowUnix)
 	}
 
 	// Acknowledge immediately (<3s limit) and run dispatch/API replies asynchronously

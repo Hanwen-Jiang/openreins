@@ -92,6 +92,7 @@ func runUp(args []string) error {
 	cfgPath := fs.String("config", "", "Path to host.json (default ~/.config/openreins/host.json)")
 	hostName := fs.String("name", "", "Display name for this host")
 	allowPTY := fs.Bool("allow-pty", true, "Allow remote Web PTY terminals")
+	replaceExisting := fs.Bool("replace", true, "Replace any existing reins up daemon holding the instance lock")
 	var rootFlags stringList
 	fs.Var(&rootFlags, "root", "Authorized workspace root <path:rw|ro> (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -104,6 +105,15 @@ func runUp(args []string) error {
 	store, err := config.OpenStore(*cfgPath)
 	if err != nil {
 		return err
+	}
+
+	if *localListen == "" {
+		lockPath := filepath.Join(filepath.Dir(store.Path()), "reins-up.lock")
+		releaseLock, lerr := acquireUpLock(lockPath, *replaceExisting)
+		if lerr != nil {
+			return lerr
+		}
+		defer releaseLock()
 	}
 
 	daemon := agent.NewDaemon(ctx, store)

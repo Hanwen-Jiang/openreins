@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -277,12 +278,17 @@ func (d *Daemon) RunConnectLoop(ctx context.Context, hubURL string) error {
 			}
 		}
 		backoff = 1 * time.Second
-		_ = d.serveConn(ctx, conn)
+		if serr := d.serveConn(ctx, conn); serr != nil && ctx.Err() == nil {
+			log.Printf("hub ws: disconnected (%v), reconnecting...", serr)
+		}
 	}
 }
 
 func (d *Daemon) serveConn(ctx context.Context, conn *websocket.Conn) error {
 	conn.SetReadLimit(20 * 1024 * 1024) // 20 MiB frame limit for large reads/uploads
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+
 	var writeMu sync.Mutex
 	sendEnv := func(env protocol.Envelope) {
 		raw, err := json.Marshal(env)
@@ -291,9 +297,12 @@ func (d *Daemon) serveConn(ctx context.Context, conn *websocket.Conn) error {
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		wctx, cancel := context.WithTimeout(connCtx, 15*time.Second)
 		defer cancel()
-		_ = conn.Write(wctx, websocket.MessageText, raw)
+		if err := conn.Write(wctx, websocket.MessageText, raw); err != nil {
+			connCancel()
+			_ = conn.CloseNow()
+		}
 	}
 
 	d.notifyMu.Lock()
@@ -306,12 +315,33 @@ func (d *Daemon) serveConn(ctx context.Context, conn *websocket.Conn) error {
 		_ = conn.Close(websocket.StatusNormalClosure, "closing")
 	}()
 
+	// Heartbeat WS ping every 20s to fail fast on half-open TUN/Cloudflare TCP sockets.
+	go func() {
+		tk := time.NewTicker(20 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-tk.C:
+				pctx, pcancel := context.WithTimeout(connCtx, 10*time.Second)
+				err := conn.Ping(pctx)
+				pcancel()
+				if err != nil {
+					connCancel()
+					_ = conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+
 	// Send initial host hello + telemetry snapshot immediately
 	d.Emit("host.hello", d.HostInfo())
 	d.Emit("telemetry.tick", d.telemetry.Snapshot(ctx))
 
 	for {
-		_, data, err := conn.Read(ctx)
+		_, data, err := conn.Read(connCtx)
 		if err != nil {
 			return err
 		}

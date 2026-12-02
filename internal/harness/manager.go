@@ -25,6 +25,7 @@ type ActiveRun struct {
 	RootID          string            `json:"root_id,omitempty"`
 	SubPath         string            `json:"sub_path,omitempty"`
 	SessionID       string            `json:"session_id"`
+	CWD             string            `json:"cwd,omitempty"`
 	Status          string            `json:"status"`
 	Events          []TranscriptEvent `json:"events"`
 	StartedAt       int64             `json:"started_at"`
@@ -360,6 +361,7 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 		RootID:          req.RootID,
 		SubPath:         req.SubPath,
 		SessionID:       req.SessionID,
+		CWD:             hostCwd,
 		Status:          "running",
 		PipelineRole:    req.PipelineRole,
 		AutoReview:      req.AutoReview,
@@ -408,6 +410,9 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 		ev.OriginHarness = req.OriginHarness
 		ev.OriginSessionID = req.OriginSessionID
 		ev.OriginScope = req.OriginScope
+		if ev.CWD == "" {
+			ev.CWD = hostCwd
+		}
 		if ev.LinkedRunID == "" {
 			ev.LinkedRunID = linked
 		}
@@ -439,6 +444,7 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 		Harness:         req.Harness,
 		Scope:           req.Scope,
 		SessionID:       run.SessionID,
+		CWD:             hostCwd,
 		Status:          "running",
 		Event:           run.Events[0],
 		PipelineRole:    run.PipelineRole,
@@ -462,6 +468,22 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 	}
 	run.cancel = cancel
 	m.mu.Unlock()
+	if sessID != "" && sessID != req.SessionID {
+		m.host.Emit("harness.event", LiveEvent{
+			RunID:           run.RunID,
+			Harness:         req.Harness,
+			Scope:           req.Scope,
+			SessionID:       sessID,
+			CWD:             hostCwd,
+			Status:          "running",
+			PipelineRole:    run.PipelineRole,
+			AutoReview:      run.AutoReview,
+			ReviewerHarness: run.ReviewerHarness,
+			OriginHarness:   run.OriginHarness,
+			OriginSessionID: run.OriginSessionID,
+			OriginScope:     run.OriginScope,
+		})
+	}
 	return run, nil
 }
 

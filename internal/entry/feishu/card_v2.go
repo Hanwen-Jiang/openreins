@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -628,4 +629,112 @@ func (c *Client) ChatExists(ctx context.Context, chatID string) bool {
 		return false
 	}
 	return true
+}
+
+// ListedMessage represents a chat message returned by Feishu's im/v1/messages history API.
+type ListedMessage struct {
+	MessageID     string
+	RootID        string
+	ParentID      string
+	ThreadID      string
+	ChatID        string
+	MessageType   string
+	CreateTimeSec int64
+	SenderID      string
+	SenderType    string
+	Content       string
+	Mentions      []any
+	Deleted       bool
+}
+
+// ListChatMessages fetches recent messages in chatID created at or after startTimeSec (Unix seconds).
+func (c *Client) ListChatMessages(ctx context.Context, chatID string, startTimeSec int64, pageSize int) ([]ListedMessage, error) {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return nil, nil
+	}
+	if pageSize <= 0 || pageSize > 50 {
+		pageSize = 20
+	}
+	tok, err := c.TenantToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	q.Set("container_id_type", "chat")
+	q.Set("container_id", chatID)
+	q.Set("sort_type", "ByCreateTimeAsc")
+	q.Set("page_size", strconv.Itoa(pageSize))
+	if startTimeSec > 0 {
+		q.Set("start_time", strconv.FormatInt(startTimeSec, 10))
+	}
+	endpoint := "https://open.feishu.cn/open-apis/im/v1/messages?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var res struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Items []struct {
+				MessageID  string `json:"message_id"`
+				RootID     string `json:"root_id"`
+				ParentID   string `json:"parent_id"`
+				ThreadID   string `json:"thread_id"`
+				ChatID     string `json:"chat_id"`
+				MsgType    string `json:"msg_type"`
+				CreateTime string `json:"create_time"`
+				Deleted    bool   `json:"deleted"`
+				Sender     struct {
+					ID         string `json:"id"`
+					SenderType string `json:"sender_type"`
+				} `json:"sender"`
+				Mentions []any `json:"mentions"`
+				Body     struct {
+					Content string `json:"content"`
+				} `json:"body"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, fmt.Errorf("feishu list messages decode error (HTTP %d): %w", resp.StatusCode, err)
+	}
+	if res.Code != 0 {
+		return nil, fmt.Errorf("feishu list messages (%d): %s", res.Code, res.Msg)
+	}
+	out := make([]ListedMessage, 0, len(res.Data.Items))
+	for _, it := range res.Data.Items {
+		ctSec, _ := strconv.ParseInt(strings.TrimSpace(it.CreateTime), 10, 64)
+		if ctSec >= 1_000_000_000_000 {
+			ctSec /= 1000
+		}
+		cid := strings.TrimSpace(it.ChatID)
+		if cid == "" {
+			cid = chatID
+		}
+		out = append(out, ListedMessage{
+			MessageID:     strings.TrimSpace(it.MessageID),
+			RootID:        strings.TrimSpace(it.RootID),
+			ParentID:      strings.TrimSpace(it.ParentID),
+			ThreadID:      strings.TrimSpace(it.ThreadID),
+			ChatID:        cid,
+			MessageType:   strings.TrimSpace(it.MsgType),
+			CreateTimeSec: ctSec,
+			SenderID:      strings.TrimSpace(it.Sender.ID),
+			SenderType:    strings.TrimSpace(it.Sender.SenderType),
+			Content:       it.Body.Content,
+			Mentions:      it.Mentions,
+			Deleted:       it.Deleted,
+		})
+	}
+	return out, nil
 }

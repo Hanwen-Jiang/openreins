@@ -837,3 +837,57 @@ func TestTranscriptPaginationBudget(t *testing.T) {
 		t.Fatalf("expected earlier page before %d, got len=%d next=%d", nextBefore, len(prevPage), prevNext)
 	}
 }
+
+func TestInspectAGBackgroundActivityAndWorkspaceURIs(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Now().UTC()
+	tsNow := now.Format(time.RFC3339)
+	tpath := filepath.Join(tmp, "transcript.jsonl")
+
+	// 1. Active non-daemon run_command keeps hasExecBgTask = true until SYSTEM_MESSAGE arrives
+	lines := []string{
+		`{"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + tsNow + `","tool_calls":[{"name":"run_command","args":{"CommandLine":"python train.py","IsDaemon":"false"}}]}`,
+		`{"step_index":11,"type":"GENERIC","status":"RUNNING","created_at":"` + tsNow + `","content":"Tool is running as a background task with task id: sess1/task-11"}`,
+		`{"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + tsNow + `","tool_calls":[{"name":"run_command","args":{"CommandLine":"reins up","IsDaemon":"true"}}]}`,
+		`{"step_index":13,"type":"GENERIC","status":"RUNNING","created_at":"` + tsNow + `","content":"Tool is running as a background task with task id: sess1/task-13"}`,
+	}
+	if err := os.WriteFile(tpath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hasExec, hasSched := inspectAGBackgroundActivityFile(tpath, now.Unix())
+	if !hasExec || hasSched {
+		t.Fatalf("expected hasExec=true hasSched=false (daemon ignored), got %v/%v", hasExec, hasSched)
+	}
+
+	// 2. Completion SYSTEM_MESSAGE clears task-11; long schedule sets hasScheduleBgTask only
+	lines = append(lines,
+		`{"step_index":14,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"`+tsNow+`","content":"[Message] sender=sess1/task-11 content=Task id \"sess1/task-11\" finished with result"}`,
+		`{"step_index":15,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+tsNow+`","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"1800","Prompt":"Check job"}}]}`,
+		`{"step_index":16,"type":"GENERIC","status":"RUNNING","created_at":"`+tsNow+`","content":"Tool is running as a background task with task id: sess1/task-16"}`,
+	)
+	if err := os.WriteFile(tpath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hasExec, hasSched = inspectAGBackgroundActivityFile(tpath, now.Unix())
+	if hasExec || !hasSched {
+		t.Fatalf("expected hasExec=false hasSched=true after task-11 done + schedule started, got %v/%v", hasExec, hasSched)
+	}
+
+	// 3. manage_task list snapshot with only daemon task clears active schedule
+	lines = append(lines,
+		`{"step_index":17,"type":"GENERIC","status":"DONE","created_at":"`+tsNow+`","content":"You have 1 background task(s) currently running:\n[{\"taskId\":\"sess1/task-13\",\"toolName\":\"run_command\",\"isDaemon\":true}]"}`,
+	)
+	if err := os.WriteFile(tpath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hasExec, hasSched = inspectAGBackgroundActivityFile(tpath, now.Unix())
+	if hasExec || hasSched {
+		t.Fatalf("expected both false when only daemon remains, got %v/%v", hasExec, hasSched)
+	}
+
+	// 4. Multi-URI preference picks /mnt/... over /home/...
+	got := decodeAGWorkspaceURIs(`["file:///home/hanwen/ml-lab","file:///mnt/e/workspace/agent"]`, nil)
+	if got != "/mnt/e/workspace/agent" {
+		t.Fatalf("expected /mnt/e/workspace/agent preferred over /home, got %q", got)
+	}
+}

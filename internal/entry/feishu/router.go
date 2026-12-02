@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,20 @@ type ChatPrefs struct {
 	ReviewerHarness string `json:"reviewer_harness,omitempty"`
 }
 
+// CachedWSConfig persists an opt-in Feishu WS configuration locally so the daemon reconnects immediately on startup.
+type CachedWSConfig struct {
+	ConnectionID string `json:"connection_id"`
+	Enabled      bool   `json:"enabled"`
+	AppID        string `json:"app_id"`
+	AppSecret    string `json:"app_secret"`
+	RootID       string `json:"root_id,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+	Harness      string `json:"harness,omitempty"`
+	Model        string `json:"model,omitempty"`
+	AllowedChats string `json:"allowed_chats,omitempty"`
+	LivingDoc    string `json:"living_doc_token,omitempty"`
+}
+
 // SessionStore persists Feishu message/thread bindings and #index session caches with 0600 permissions.
 type SessionStore struct {
 	mu               sync.RWMutex
@@ -52,6 +67,9 @@ type SessionStore struct {
 	ChatProjectCache map[string][]string         `json:"chat_project_cache"`
 	ProjectChats     map[string]string           `json:"project_chats"`
 	ChatPrefs        map[string]ChatPrefs        `json:"chat_prefs"`
+	SeenMessages     map[string]int64            `json:"seen_messages,omitempty"`
+	ChatWatermarks   map[string]int64            `json:"chat_watermarks,omitempty"`
+	WSConfigs        map[string]CachedWSConfig   `json:"ws_configs,omitempty"`
 	LastUserOpenID   string                      `json:"last_user_open_id,omitempty"`
 }
 
@@ -66,6 +84,9 @@ func NewSessionStore(path string) *SessionStore {
 		ChatProjectCache: map[string][]string{},
 		ProjectChats:     map[string]string{},
 		ChatPrefs:        map[string]ChatPrefs{},
+		SeenMessages:     map[string]int64{},
+		ChatWatermarks:   map[string]int64{},
+		WSConfigs:        map[string]CachedWSConfig{},
 	}
 	if path != "" {
 		if raw, err := os.ReadFile(path); err == nil {
@@ -93,6 +114,15 @@ func NewSessionStore(path string) *SessionStore {
 			}
 			if s.ChatPrefs == nil {
 				s.ChatPrefs = map[string]ChatPrefs{}
+			}
+			if s.SeenMessages == nil {
+				s.SeenMessages = map[string]int64{}
+			}
+			if s.ChatWatermarks == nil {
+				s.ChatWatermarks = map[string]int64{}
+			}
+			if s.WSConfigs == nil {
+				s.WSConfigs = map[string]CachedWSConfig{}
 			}
 		}
 	}
@@ -317,6 +347,129 @@ func (s *SessionStore) UpdatePrefs(chatID string, fn func(*ChatPrefs)) {
 	s.ChatPrefs[chatID] = p
 	s.saveLocked()
 	s.mu.Unlock()
+}
+
+func (s *SessionStore) MarkSeenMessage(id string, nowUnix int64) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return true
+	}
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.MsgToSession[id]; ok {
+		return false
+	}
+	if ts, ok := s.SeenMessages[id]; ok && nowUnix-ts < 48*3600 {
+		return false
+	}
+	if len(s.SeenMessages) > 600 {
+		cutoff := nowUnix - 48*3600
+		for k, ts := range s.SeenMessages {
+			if ts < cutoff {
+				delete(s.SeenMessages, k)
+			}
+		}
+		if len(s.SeenMessages) > 600 {
+			type kv struct {
+				k  string
+				ts int64
+			}
+			var arr []kv
+			for k, ts := range s.SeenMessages {
+				arr = append(arr, kv{k: k, ts: ts})
+			}
+			sort.Slice(arr, func(i, j int) bool { return arr[i].ts < arr[j].ts })
+			for i := 0; i < len(arr)-450; i++ {
+				delete(s.SeenMessages, arr[i].k)
+			}
+		}
+	}
+	s.SeenMessages[id] = nowUnix
+	s.saveLocked()
+	return true
+}
+
+func (s *SessionStore) GetChatWatermark(chatID string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ChatWatermarks[strings.TrimSpace(chatID)]
+}
+
+func (s *SessionStore) AdvanceChatWatermark(chatID string, ts int64) {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" || ts <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if ts > s.ChatWatermarks[chatID] {
+		s.ChatWatermarks[chatID] = ts
+		s.saveLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *SessionStore) ListSyncChatIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seen := map[string]bool{}
+	var out []string
+	add := func(cid string) {
+		cid = strings.TrimSpace(cid)
+		if cid == "" || seen[cid] {
+			return
+		}
+		seen[cid] = true
+		out = append(out, cid)
+	}
+	for _, cid := range s.ProjectChats {
+		add(cid)
+	}
+	for cid := range s.ChatLastSession {
+		add(cid)
+	}
+	for cid, p := range s.ChatPrefs {
+		if p.DedicatedGroup {
+			add(cid)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *SessionStore) UpsertWSConfig(cfg CachedWSConfig) {
+	if strings.TrimSpace(cfg.ConnectionID) == "" {
+		return
+	}
+	s.mu.Lock()
+	s.WSConfigs[cfg.ConnectionID] = cfg
+	s.saveLocked()
+	s.mu.Unlock()
+}
+
+func (s *SessionStore) RemoveWSConfig(connID string) {
+	connID = strings.TrimSpace(connID)
+	if connID == "" {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.WSConfigs[connID]; ok {
+		delete(s.WSConfigs, connID)
+		s.saveLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *SessionStore) ListWSConfigs() []CachedWSConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]CachedWSConfig, 0, len(s.WSConfigs))
+	for _, cfg := range s.WSConfigs {
+		out = append(out, cfg)
+	}
+	return out
 }
 
 // IncomingResource describes an inbound Feishu image or file resource extracted from text/image/file/post messages.

@@ -101,6 +101,8 @@ export function useHarnessesController(
   selectedRunIdRef.current = selectedRunId;
   const runsRef = useRef<Record<string, ActiveRun>>({});
   runsRef.current = runs;
+  const sessionsRef = useRef<SessionSummary[]>([]);
+  sessionsRef.current = sessions;
   const [settledRuns, setSettledRuns] = useState<Record<string, boolean>>({});
   const [transcript, setTranscript] = useState<TranscriptEvent[]>([]);
 
@@ -177,6 +179,9 @@ export function useHarnessesController(
       .finally(() => setProbesLoading(false));
   };
 
+  const loadAllRef = useRef(loadAll);
+  loadAllRef.current = loadAll;
+
   useEffect(() => {
     setSelectedSession(null);
     setSelectedRunId("");
@@ -185,15 +190,48 @@ export function useHarnessesController(
     setSettledRuns({});
     loadAll(false);
     if (!rpc) return;
-    const timer = window.setInterval(() => {
-      void refreshQuotas(false);
+    const unsubConn = rpc.onConnectionChange((connected) => {
+      if (connected) {
+        loadAllRef.current(false);
+      }
+    });
+    const quotaTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshQuotas(false);
+      }
     }, 60_000);
-    return () => window.clearInterval(timer);
+    const sessionsTimer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      rpc
+        .call<{ sessions: SessionSummary[] }>("harness.sessions", { limit: 120 })
+        .then((sRes) => {
+          const list = sRes.sessions || [];
+          setSessions(list);
+          const curSess = selectedSessionRef.current;
+          if (curSess?.id) {
+            const updated = list.find((s) => s.harness === curSess.harness && s.id === curSess.id);
+            if (updated) {
+              setSelectedSession(updated);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 10_000);
+    return () => {
+      unsubConn();
+      window.clearInterval(quotaTimer);
+      window.clearInterval(sessionsTimer);
+    };
   }, [rpc]);
 
   useEffect(() => {
     if (!rpc) return;
-    return rpc.onNotification((n) => {
+    let debouncedRefresh: number | null = null;
+    const unsubNotif = rpc.onNotification((n) => {
+      if (n.method === "relay.host_status" && n.params?.online) {
+        loadAllRef.current(false);
+        return;
+      }
       if (n.method === "harness.event") {
         const ev = n.params as LiveHarnessEvent;
         const curSelId = selectedRunIdRef.current;
@@ -205,6 +243,7 @@ export function useHarnessesController(
             harness: ev.harness,
             scope: ev.scope,
             session_id: ev.session_id,
+            cwd: ev.cwd,
             status: ev.status || "running",
             events: [],
             started_at: Math.floor(Date.now() / 1000),
@@ -215,6 +254,7 @@ export function useHarnessesController(
             [ev.run_id]: {
               ...cur,
               session_id: ev.session_id || cur.session_id,
+              cwd: ev.cwd || cur.cwd,
               status: ev.status || cur.status,
               events: nextEvents,
               pipeline_role: ev.pipeline_role ?? cur.pipeline_role,
@@ -229,22 +269,59 @@ export function useHarnessesController(
           };
         });
 
-        // Auto-bind session_id when a new thread receives its persistent session ID
-        if (ev.session_id && ev.run_id === curSelId && (!curSelSess || !curSelSess.id)) {
-          const firstPrompt = runsRef.current[ev.run_id]?.events.find((x) => x.kind === "user")?.content || "";
+        // Live-upsert any active session (from Web, Feishu, or IDE) into sidebar sessions
+        if (ev.session_id) {
+          const liveStatus = ev.status === "running" || ev.status === "waiting_approval" ? "running" : "idle";
+          const nowUnix = Math.floor(Date.now() / 1000);
+          const knownBefore = sessionsRef.current.some((s) => s.harness === ev.harness && s.id === ev.session_id);
+          const promptTitle =
+            ev.event?.kind === "user" && ev.event?.content
+              ? ev.event.content.slice(0, 64)
+              : runsRef.current[ev.run_id]?.events.find((x) => x.kind === "user")?.content?.slice(0, 64) || "";
           const bound: SessionSummary = {
             id: ev.session_id,
             harness: ev.harness,
             scope: ev.scope,
-            title: firstPrompt ? firstPrompt.slice(0, 64) : `${ev.harness} · ${ev.session_id.slice(0, 8)}`,
-            updated_at: Math.floor(Date.now() / 1000),
-            status: ev.status === "running" || ev.status === "waiting_approval" ? "running" : "idle",
+            cwd: ev.cwd,
+            title: promptTitle || `${ev.harness} · ${ev.session_id.slice(0, 8)}`,
+            updated_at: nowUnix,
+            status: liveStatus,
           };
-          setSelectedSession(bound);
+
+          if (ev.run_id === curSelId && (!curSelSess || !curSelSess.id)) {
+            setSelectedSession(bound);
+          } else if (curSelSess && curSelSess.harness === ev.harness && curSelSess.id === ev.session_id) {
+            setSelectedSession((prev) =>
+              prev ? { ...prev, status: liveStatus, updated_at: nowUnix, cwd: prev.cwd || ev.cwd } : prev
+            );
+          }
+
           setSessions((prev) => {
-            if (prev.some((s) => s.harness === bound.harness && s.id === bound.id)) return prev;
+            const idx = prev.findIndex((s) => s.harness === ev.harness && s.id === ev.session_id);
+            if (idx >= 0) {
+              const cur = prev[idx];
+              const next = [...prev];
+              next[idx] = {
+                ...cur,
+                status: liveStatus,
+                updated_at: nowUnix,
+                cwd: cur.cwd || ev.cwd,
+              };
+              return next;
+            }
             return [bound, ...prev];
           });
+
+          if (!knownBefore && ev.pipeline_role !== "reviewer") {
+            if (debouncedRefresh !== null) window.clearTimeout(debouncedRefresh);
+            debouncedRefresh = window.setTimeout(() => {
+              debouncedRefresh = null;
+              rpc
+                .call<{ sessions: SessionSummary[] }>("harness.sessions", { limit: 120 })
+                .then((sRes) => setSessions(sRes.sessions || []))
+                .catch(() => {});
+            }, 800);
+          }
         }
 
         if (
@@ -312,6 +389,10 @@ export function useHarnessesController(
         }
       }
     });
+    return () => {
+      unsubNotif();
+      if (debouncedRefresh !== null) window.clearTimeout(debouncedRefresh);
+    };
   }, [rpc]);
 
   const refreshCatalogs = async () => {
@@ -632,9 +713,46 @@ export function useHarnessesController(
     }
     return [...transcript, ...activeRun.events];
   }, [activeRun, settledRuns, transcript]);
+  useEffect(() => {
+    if (!rpc || !selectedSession?.id || selectedSession.status !== "running" || activeRun) {
+      return;
+    }
+    const targetHarness = selectedSession.harness;
+    const targetScope = selectedSession.scope;
+    const targetId = selectedSession.id;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      rpc
+        .call<{
+          events: TranscriptEvent[];
+          total?: number;
+          has_more?: boolean;
+          next_before?: number;
+        }>("harness.transcript", {
+          harness: targetHarness,
+          scope: targetScope,
+          session_id: targetId,
+          limit: 220,
+        })
+        .then((res) => {
+          const cur = selectedSessionRef.current;
+          if (!cur || cur.id !== targetId || cur.harness !== targetHarness) return;
+          const evs = res.events || [];
+          if (evs.length > 0) {
+            setTranscript(evs);
+            setTranscriptHasMore(Boolean(res.has_more));
+            setTranscriptTotal(res.total ?? evs.length);
+            setTranscriptNextBefore(res.next_before ?? 0);
+          }
+        })
+        .catch(() => {});
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [rpc, selectedSession?.id, selectedSession?.harness, selectedSession?.scope, selectedSession?.status, activeRun]);
+
   const isActiveRunning = activeRun
     ? activeRun.status === "running" || activeRun.status === "waiting_approval"
-    : false;
+    : selectedSession?.status === "running";
 
   return {
     probes,

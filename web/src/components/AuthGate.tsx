@@ -3,6 +3,8 @@ import { KeyRound, ShieldCheck } from "lucide-react";
 import { apiFetch } from "../lib/rpc";
 import { Badge } from "./ui/badge-clean";
 import { Button } from "./ui/button-clean";
+import { Card } from "./ui/card-clean";
+import { TextField } from "./ui/text-field-clean";
 
 interface Props {
   oauthProviders: string[];
@@ -36,8 +38,8 @@ export const AuthGate: React.FC<Props> = ({ oauthProviders, onAuthenticated }) =
   };
 
   return (
-    <div style={{ display: "grid", placeItems: "center", height: "100%", padding: 24 }}>
-      <div className="card" style={{ width: "100%", maxWidth: 420, display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ display: "grid", placeItems: "center", height: "100%", padding: 24, background: "var(--page)" }}>
+      <Card style={{ width: "100%", maxWidth: 420, padding: 20, gap: 16 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <div
             style={{
@@ -54,29 +56,27 @@ export const AuthGate: React.FC<Props> = ({ oauthProviders, onAuthenticated }) =
             <ShieldCheck size={20} />
           </div>
           <div>
-            <div style={{ fontWeight: 650, fontSize: 16 }}>OpenReins Control Plane</div>
+            <div style={{ fontWeight: 620, fontSize: 16 }}>OpenReins Control Plane</div>
             <div style={{ fontSize: 12, color: "var(--muted)" }}>
-              Zero-persistence encrypted relay for AI coding harnesses
+              Zero-persistence encrypted relay for AI harnesses
             </div>
           </div>
         </div>
 
         <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <label style={{ fontSize: 12, color: "var(--text-2)" }} htmlFor="reins-access-key">
-            Access Key
-          </label>
-          <div style={{ display: "flex", gap: 8 }}>
-            <input
-              id="reins-access-key"
-              className="input"
-              type="password"
-              autoFocus
-              aria-label="Enter REINS_ACCESS_KEY"
-              placeholder="Enter REINS_ACCESS_KEY"
-              value={accessKey}
-              onChange={(e) => setAccessKey(e.target.value)}
-              style={{ flex: 1 }}
-            />
+          <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+            <div style={{ flex: 1 }}>
+              <TextField
+                id="reins-access-key"
+                label="Access Key"
+                type="password"
+                autoFocus
+                aria-label="Enter REINS_ACCESS_KEY"
+                placeholder="Enter REINS_ACCESS_KEY"
+                value={accessKey}
+                onChange={(e) => setAccessKey(e.target.value)}
+              />
+            </div>
             <Button
               variant="primary"
               type="submit"
@@ -111,7 +111,7 @@ export const AuthGate: React.FC<Props> = ({ oauthProviders, onAuthenticated }) =
             </div>
           </div>
         )}
-      </div>
+      </Card>
     </div>
   );
 };

@@ -445,8 +445,8 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           background: var(--surface-hover);
         }
         .hmp-seg:focus-visible {
-          outline: 2px solid var(--aui-focus);
-          outline-offset: -2px;
+          background: var(--surface-hover);
+          color: var(--text);
           border-radius: 999px;
         }
         .hmp-icon {
@@ -492,7 +492,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           position: absolute;
           bottom: calc(100% + 8px);
           left: 0;
-          background: var(--aui-overlay);
+          background: var(--surface);
           border: 1px solid var(--line-strong);
           border-radius: 14px;
           box-shadow: var(--shadow-popover);
@@ -549,8 +549,8 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           border-color: var(--line);
         }
         .hmp-row:focus-visible {
-          outline: 2px solid var(--aui-focus);
-          outline-offset: -2px;
+          background: var(--surface-hover);
+          border-color: var(--accent);
         }
         .hmp-row-top {
           display: flex;

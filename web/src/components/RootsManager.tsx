@@ -5,6 +5,7 @@ import type { HostInfo, TelemetrySnapshot, WorkspaceRoot } from "../types";
 import type { TelemetryPoint } from "../App";
 import { Badge } from "./ui/badge-clean";
 import { Button } from "./ui/button-clean";
+import { Card } from "./ui/card-clean";
 import { Select } from "./ui/select-clean";
 import { StatCard } from "./ui/stat-card-clean";
 import { Switch } from "./ui/switch-clean";
@@ -154,7 +155,7 @@ export const RootsManager: React.FC<Props> = ({
         </div>
 
         {/* Host Security Policy & Scopes */}
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <Card style={{ gap: 14 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
               <Shield size={16} style={{ color: "var(--accent)" }} />
@@ -166,22 +167,22 @@ export const RootsManager: React.FC<Props> = ({
           <Switch
             placement="end"
             label="Remote Web PTY"
-            description="Allow interactive bash / PowerShell terminals inside the browser drawer"
+            description="Allow interactive bash / PowerShell terminals inside the Work Area"
             checked={Boolean(hostInfo?.allow_pty)}
             onChange={(e) => togglePTY(e.target.checked)}
           />
 
-          <div className="scope-chips">
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
             {(hostInfo?.scopes || []).map((s) => (
               <Badge key={s.name} tone={s.available ? "info" : "neutral"} dot={s.available}>
                 [{s.name}] {s.display_name} · {s.home_dir}
               </Badge>
             ))}
           </div>
-        </div>
+        </Card>
 
         {/* Authorized Roots */}
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <Card style={{ gap: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
             <HardDrive size={16} style={{ color: "var(--accent)" }} />
             Authorized Workspace Roots
@@ -296,7 +297,7 @@ export const RootsManager: React.FC<Props> = ({
               ))}
             </tbody>
           </table>
-        </div>
+        </Card>
       </div>
     </div>
   );

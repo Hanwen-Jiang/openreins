@@ -1,13 +1,18 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { FileEdit, FileText, GitCompare, Globe, Search, Terminal, Wrench } from "lucide-react";
-import type { ActiveRun, TranscriptEvent } from "../types";
+import type { ActiveRun, QuestionItem, TranscriptEvent } from "../types";
 import { MarkdownContent } from "../lib/markdown";
+import { HARNESS_LABELS } from "../lib/workspaces";
+import { AgentHandoff, type Handoff, type HandoffAgent, type HandoffTask } from "./ui/agent-handoff-clean";
 import { ApprovalCard, type ApprovalDetail, type ApprovalRisk } from "./ui/approval-card-clean";
+import { Avatar } from "./ui/avatar-clean";
 import { Badge } from "./ui/badge-clean";
 import { Button } from "./ui/button-clean";
+import { DecisionCard, type Decision, type DecisionAnswer } from "./ui/decision-card-clean";
 import { MessageActions } from "./ui/message-actions-clean";
 import { Skeleton } from "./ui/shimmer-loader";
 import { ThinkingLoader } from "./ui/thinking-loader-clean";
+import { ThinkingState, type ThinkingStep } from "./ui/thinking-state-clean";
 import { ToolCallCard, ToolCallGroup, type ToolCallStatus } from "./ui/tool-call-card-clean";
 
 interface Props {
@@ -25,8 +30,6 @@ interface Props {
     answers?: Record<string, string>
   ) => Promise<void> | void;
   onTriggerReview?: (reviewerHarness?: string) => Promise<void> | void;
-  onApplyReviewFix?: (extraNote?: string) => Promise<void> | void;
-  onDismissReview?: () => Promise<void> | void;
   onSelectRun?: (runId: string) => void;
 }
 
@@ -38,7 +41,8 @@ type MergedTool = TranscriptEvent & {
 
 type Segment =
   | { type: "event"; event: TranscriptEvent }
-  | { type: "tool_group"; tools: MergedTool[] };
+  | { type: "tool_group"; tools: MergedTool[] }
+  | { type: "thinking_group"; steps: ThinkingStep[] };
 
 export const SessionThread: React.FC<Props> = ({
   events,
@@ -50,12 +54,9 @@ export const SessionThread: React.FC<Props> = ({
   hasTargetSession = false,
   onApprove,
   onTriggerReview,
-  onApplyReviewFix,
-  onDismissReview,
   onSelectRun,
 }) => {
   const segments = useMemo(() => buildSegments(events), [events]);
-  const [fixNote, setFixNote] = useState("");
   const [pipeBusy, setPipeBusy] = useState(false);
 
   if (loading && events.length === 0) {
@@ -88,7 +89,8 @@ export const SessionThread: React.FC<Props> = ({
   const waitingApproval =
     lastSeg?.type === "event" &&
     (lastSeg.event.kind === "approval_request" || lastSeg.event.kind === "question_request");
-  const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval;
+  const hasLiveThinking = lastSeg?.type === "thinking_group";
+  const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval && !hasLiveThinking;
 
   const effHarness = activeRun?.harness || currentHarness || "antigravity";
   const defaultReviewer = effHarness === "codex" ? "claude-code" : "codex";
@@ -102,59 +104,95 @@ export const SessionThread: React.FC<Props> = ({
     activeRun?.pipeline_role !== "reviewer" &&
     (activeRun?.status === "completed" || (!activeRun && hasTargetSession));
 
+  const pipelineRelay = useMemo(() => {
+    if (!isPipelineStage || !activeRun) return null;
+    const writerH =
+      activeRun.origin_harness ||
+      (activeRun.pipeline_role === "writer" ? activeRun.harness : "antigravity");
+    const reviewerH =
+      activeRun.reviewer_harness ||
+      (activeRun.pipeline_role === "reviewer"
+        ? activeRun.harness
+        : writerH === "codex"
+          ? "claude-code"
+          : "codex");
+
+    const agents: HandoffAgent[] = [
+      {
+        id: "writer",
+        name: HARNESS_LABELS[writerH] || writerH,
+        model: "Writer",
+        avatar: <Avatar kind="agent" size={20} seed={writerH} />,
+        description: "Implements changes",
+      },
+      {
+        id: "reviewer",
+        name: HARNESS_LABELS[reviewerH] || reviewerH,
+        model: "Reviewer",
+        avatar: <Avatar kind="agent" size={20} seed={reviewerH} />,
+        description: "Read-only diff review",
+      },
+    ];
+    const handoffs: Handoff[] = [
+      {
+        id: `ho_${activeRun.run_id}`,
+        from: "writer",
+        to: "reviewer",
+        task: "Cross-harness verification",
+        items: [
+          { id: "diff", label: "Git diff & touched files", kind: "file" },
+          { id: "sess", label: activeRun.origin_session_id ? `Session #${activeRun.origin_session_id.slice(0, 8)}` : "Conversation context", kind: "source" },
+        ],
+      },
+    ];
+    const tasks: HandoffTask[] = [
+      {
+        id: activeRun.run_id,
+        title: "Cross-harness verification",
+        status: activeRun.status === "error" ? "warning" : activeRun.status === "completed" ? "done" : "working",
+        agent: activeRun.pipeline_role === "reviewer" ? "reviewer" : "writer",
+        note: activeRun.status,
+      },
+    ];
+    return { agents, handoffs, tasks };
+  }, [isPipelineStage, activeRun]);
+
   return (
-    <div style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
-      {isPipelineStage && activeRun && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            padding: "8px 12px",
-            borderRadius: 10,
-            border: "1px solid var(--border)",
-            background: "var(--surface)",
-            fontSize: 12.5,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <Badge
-              tone={
-                activeRun.pipeline_role === "reviewer"
-                  ? "info"
-                  : activeRun.pipeline_role === "fixer"
-                    ? "warning"
-                    : "success"
-              }
-            >
-              {activeRun.pipeline_role === "writer"
-                ? `Stage 1/2 · ${activeRun.harness}`
-                : activeRun.pipeline_role === "reviewer"
-                  ? `Stage 2/2 · Review (${activeRun.harness})`
-                  : `Fixing · ${activeRun.harness}`}
-            </Badge>
-            <span style={{ color: "var(--muted)" }}>
-              {activeRun.pipeline_role === "writer" && activeRun.reviewer_harness
-                ? `Auto-review paired with ${activeRun.reviewer_harness}`
-                : activeRun.origin_harness
-                  ? `From ${activeRun.origin_harness}${activeRun.origin_session_id ? ` #${activeRun.origin_session_id.slice(0, 8)}` : ""}`
-                  : ""}
-            </span>
-          </div>
+    <div style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
+      {pipelineRelay && activeRun && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <AgentHandoff
+            agents={pipelineRelay.agents}
+            handoffs={pipelineRelay.handoffs}
+            tasks={pipelineRelay.tasks}
+          />
           {activeRun.linked_run_id && onSelectRun && (
-            <Button size="sm" variant="secondary" onClick={() => onSelectRun(activeRun.linked_run_id!)}>
-              {activeRun.pipeline_role === "writer"
-                ? "View Stage 2 Review"
-                : activeRun.pipeline_role === "reviewer"
-                  ? "View Fix Run"
-                  : "Open Linked Run"}
-            </Button>
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <Button size="sm" variant="secondary" onClick={() => onSelectRun(activeRun.linked_run_id!)}>
+                {activeRun.pipeline_role === "writer"
+                  ? "Open Stage 2 Review"
+                  : activeRun.pipeline_role === "reviewer"
+                    ? "Open Fix Run"
+                    : "Open Linked Run"}
+              </Button>
+            </div>
           )}
         </div>
       )}
 
       {segments.map((seg, i) => {
+        if (seg.type === "thinking_group") {
+          const isLastThinking = isRunning && i === segments.length - 1;
+          return (
+            <ThinkingState
+              key={`th_${i}`}
+              steps={seg.steps}
+              doneLabel="Thought process"
+              collapseOnDone={!isLastThinking}
+            />
+          );
+        }
+
         if (seg.type === "tool_group") {
           if (seg.tools.length === 1) {
             const t = seg.tools[0];
@@ -197,13 +235,30 @@ export const SessionThread: React.FC<Props> = ({
         }
 
         if (ev.kind === "question_request") {
+          const resolved = events.find(
+            (e) => e.kind === "approval_resolved" && e.approval_id === ev.approval_id
+          );
+          const qs = ev.questions || [];
           return (
-            <ThreadQuestion
+            <div
               key={ev.approval_id || `q_${i}`}
-              event={ev}
-              events={events}
-              onApprove={onApprove}
-            />
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12.5,
+                color: "var(--muted)",
+                padding: "4px 2px",
+              }}
+            >
+              <Badge tone={resolved ? (resolved.approved === false ? "neutral" : "success") : "warning"}>
+                {resolved ? (resolved.approved === false ? "Skipped" : "Answered") : "Waiting in Decision Card"}
+              </Badge>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {qs[0]?.question || "Clarifying question"}
+                {resolved?.content ? ` — ${resolved.content}` : ""}
+              </span>
+            </div>
           );
         }
 
@@ -230,110 +285,46 @@ export const SessionThread: React.FC<Props> = ({
         }
 
         const text = ev.content || "";
+        const isLastAssistant = isRunning && i === segments.length - 1;
         return (
-          <div key={`a_${ev.index}_${i}`} data-ui-message style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <MarkdownContent content={text} />
-            <MessageActions text={text} actions={["copy"]} />
+          <div key={`a_${ev.index}_${i}`} style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+            <div style={{ paddingTop: 3, flexShrink: 0 }}>
+              <Avatar
+                kind="agent"
+                size={24}
+                seed={effHarness}
+                name={HARNESS_LABELS[effHarness] || effHarness}
+                working={isLastAssistant}
+              />
+            </div>
+            <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+              <MarkdownContent content={text} />
+              <MessageActions text={text} actions={["copy"]} />
+            </div>
           </div>
         );
       })}
 
       {shouldShowThinking && (
-        <div>
-          <ThinkingLoader phases={["Running agent", "Streaming output"]} size="sm" variant="pill" />
+        <div style={{ paddingLeft: 36 }}>
+          <ThinkingLoader phases={["Thinking"]} size="sm" variant="pill" />
         </div>
       )}
 
-      {activeRun?.pipeline_role === "reviewer" && activeRun.status === "completed" && (
-        <div
-          style={{
-            border: "1px solid var(--border)",
-            borderRadius: 12,
-            background: "var(--surface)",
-            padding: "12px 14px",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          {activeRun.linked_run_id ? (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 12.5, color: "var(--text)" }}>
-                ✓ Sent findings to <strong>{activeRun.origin_harness || "writer"}</strong> for fixing
-              </span>
-              {onSelectRun && (
-                <Button size="sm" variant="secondary" onClick={() => onSelectRun(activeRun.linked_run_id!)}>
-                  View Fix Run
-                </Button>
-              )}
-            </div>
-          ) : activeRun.review_dismissed ? (
-            <div style={{ fontSize: 12.5, color: "var(--muted)" }}>Review dismissed / accepted</div>
-          ) : (
-            <>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <Badge tone="warning">Review Complete · Decision Required</Badge>
-                <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                  Target: {activeRun.origin_harness || "writer"}{" "}
-                  {activeRun.origin_session_id ? `#${activeRun.origin_session_id.slice(0, 8)}` : ""}
-                </span>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <input
-                  type="text"
-                  value={fixNote}
-                  onChange={(e) => setFixNote(e.target.value)}
-                  placeholder="Optional fix note (e.g. fix P1 findings only)…"
-                  style={{
-                    flex: "1 1 220px",
-                    height: 32,
-                    padding: "0 10px",
-                    borderRadius: 8,
-                    border: "1px solid var(--border)",
-                    background: "var(--canvas, var(--page))",
-                    color: "var(--text)",
-                    fontSize: 12.5,
-                  }}
-                />
-                {onApplyReviewFix && activeRun.origin_harness && (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={pipeBusy}
-                    onClick={async () => {
-                      setPipeBusy(true);
-                      try {
-                        await onApplyReviewFix(fixNote.trim() || undefined);
-                      } finally {
-                        setPipeBusy(false);
-                      }
-                    }}
-                  >
-                    Fix with {activeRun.origin_harness}
-                  </Button>
-                )}
-                {onDismissReview && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={pipeBusy}
-                    onClick={async () => {
-                      setPipeBusy(true);
-                      try {
-                        await onDismissReview();
-                      } finally {
-                        setPipeBusy(false);
-                      }
-                    }}
-                  >
-                    Dismiss
-                  </Button>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      )}
+      {activeRun?.pipeline_role === "reviewer" &&
+        activeRun.status === "completed" &&
+        activeRun.linked_run_id && (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 6 }}>
+            <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
+              ✓ Review findings handed off to <strong>{activeRun.origin_harness || "writer"}</strong>
+            </span>
+            {onSelectRun && (
+              <Button size="sm" variant="secondary" onClick={() => onSelectRun(activeRun.linked_run_id!)}>
+                View Fix Run
+              </Button>
+            )}
+          </div>
+        )}
 
       {canTriggerManualReview && (
         <div
@@ -342,8 +333,8 @@ export const SessionThread: React.FC<Props> = ({
             alignItems: "center",
             justifyContent: "space-between",
             gap: 10,
-            paddingTop: 8,
-            borderTop: "1px solid var(--border)",
+            paddingTop: 10,
+            borderTop: "1px solid var(--line)",
           }}
         >
           <span style={{ fontSize: 12, color: "var(--muted)" }}>Cross-harness verification</span>
@@ -366,6 +357,143 @@ export const SessionThread: React.FC<Props> = ({
           </Button>
         </div>
       )}
+    </div>
+  );
+};
+
+/** Docked affectUI DecisionCard rendered above AgentComposer for HILOOP questions & Stage-2 Review decisions. */
+export const SessionDecisionDock: React.FC<{
+  events: TranscriptEvent[];
+  activeRun: ActiveRun | null;
+  currentHarness: string;
+  onApprove: (
+    approvalId: string,
+    approved: boolean,
+    note?: string,
+    answers?: Record<string, string>
+  ) => Promise<void> | void;
+  onApplyReviewFix?: (extraNote?: string) => Promise<void> | void;
+  onDismissReview?: () => Promise<void> | void;
+}> = ({
+  events,
+  activeRun,
+  currentHarness,
+  onApprove,
+  onApplyReviewFix,
+  onDismissReview,
+}) => {
+  const [questionIndex, setQuestionIndex] = useState(0);
+  const [partialAnswers, setPartialAnswers] = useState<Record<string, string>>({});
+  const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({});
+
+  const pendingQuestionEvent = useMemo(() => {
+    const resolved = new Set(
+      events.filter((e) => e.kind === "approval_resolved" && e.approval_id).map((e) => e.approval_id!)
+    );
+    return events.find(
+      (e) =>
+        e.kind === "question_request" &&
+        e.approval_id &&
+        !resolved.has(e.approval_id) &&
+        !dismissedIds[e.approval_id]
+    );
+  }, [events, dismissedIds]);
+
+  useEffect(() => {
+    setQuestionIndex(0);
+    setPartialAnswers({});
+  }, [pendingQuestionEvent?.approval_id]);
+
+  const reviewNeedsDecision =
+    Boolean(activeRun) &&
+    activeRun?.pipeline_role === "reviewer" &&
+    activeRun?.status === "completed" &&
+    !activeRun?.review_dismissed &&
+    !activeRun?.linked_run_id;
+
+  const decisions: Decision[] = useMemo(() => {
+    const list: Decision[] = [];
+    if (pendingQuestionEvent && pendingQuestionEvent.questions && pendingQuestionEvent.questions.length > 0) {
+      const qs: QuestionItem[] = pendingQuestionEvent.questions;
+      const curQ = qs[Math.min(questionIndex, qs.length - 1)];
+      const optRows = (curQ.options || []).slice(0, 5).map((opt, idx) => {
+        const cleanTitle = opt.label.replace(/^\(Recommended\)\s*/i, "").trim();
+        const isRec =
+          /^\(Recommended\)/i.test(opt.label) || idx === 0 && qs.length === 1 && /recommended/i.test(opt.label);
+        return {
+          id: opt.label,
+          title: cleanTitle || opt.label,
+          summary: opt.description,
+          recommended: isRec,
+        };
+      });
+      list.push({
+        id: `q:${pendingQuestionEvent.approval_id}:${questionIndex}`,
+        task: curQ.header || (qs.length > 1 ? `Question ${questionIndex + 1} of ${qs.length}` : HARNESS_LABELS[currentHarness] || currentHarness),
+        question: curQ.question,
+        kind: "decision",
+        options: optRows,
+      });
+    } else if (reviewNeedsDecision && activeRun) {
+      const targetName = HARNESS_LABELS[activeRun.origin_harness || ""] || activeRun.origin_harness || "writer";
+      list.push({
+        id: `rev:${activeRun.run_id}`,
+        task: `Stage 2 Review · ${targetName}`,
+        question: `Review finished. Hand findings back to ${targetName} for 1-click repair?`,
+        kind: "decision",
+        options: [
+          {
+            id: "fix",
+            title: `Fix with ${targetName}`,
+            summary: `Resume ${targetName} and resolve review findings`,
+            recommended: true,
+          },
+          {
+            id: "dismiss",
+            title: "Dismiss review",
+            summary: "Accept current code without another automated edit pass",
+          },
+        ],
+      });
+    }
+    return list;
+  }, [pendingQuestionEvent, questionIndex, currentHarness, reviewNeedsDecision, activeRun]);
+
+  if (decisions.length === 0) return null;
+
+  const handleDecide = async (id: string, answer: DecisionAnswer) => {
+    if (id.startsWith("q:") && pendingQuestionEvent?.approval_id && pendingQuestionEvent.questions) {
+      const qs = pendingQuestionEvent.questions;
+      const chosenText =
+        typeof answer === "string"
+          ? answer
+          : answer.option || answer.text || qs[questionIndex]?.options?.[0]?.label || "";
+      const nextAnswers = { ...partialAnswers, [String(questionIndex)]: chosenText };
+      if (questionIndex + 1 < qs.length) {
+        setPartialAnswers(nextAnswers);
+        setQuestionIndex((idx) => idx + 1);
+        return;
+      }
+      const approvalId = pendingQuestionEvent.approval_id;
+      setDismissedIds((prev) => ({ ...prev, [approvalId]: true }));
+      const note = Object.values(nextAnswers).filter(Boolean).join(" · ");
+      await onApprove(approvalId, true, note || undefined, nextAnswers);
+      return;
+    }
+
+    if (id.startsWith("rev:")) {
+      if (typeof answer === "object" && answer.option === "dismiss") {
+        await onDismissReview?.();
+        return;
+      }
+      const note = typeof answer === "object" && answer.text ? answer.text : undefined;
+      await onApplyReviewFix?.(note);
+    }
+  };
+
+  return (
+    <div style={{ maxWidth: 740, width: "100%", margin: "0 auto", padding: "0 24px 6px" }}>
+      <DecisionCard decisions={decisions} onDecide={handleDecide} />
     </div>
   );
 };
@@ -442,165 +570,25 @@ const ThreadApproval: React.FC<{
   );
 };
 
-const ThreadQuestion: React.FC<{
-  event: TranscriptEvent;
-  events: TranscriptEvent[];
-  onApprove: (
-    approvalId: string,
-    approved: boolean,
-    note?: string,
-    answers?: Record<string, string>
-  ) => Promise<void> | void;
-}> = ({ event, events, onApprove }) => {
-  const resolved = events.find(
-    (e) => e.kind === "approval_resolved" && e.approval_id === event.approval_id
-  );
-  const questions = event.questions || [];
-  const [selected, setSelected] = useState<Record<number, string[]>>({});
-  const [customNote, setCustomNote] = useState("");
-  const [localDone, setLocalDone] = useState<"submitted" | "skipped" | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-
-  const doneState = resolved
-    ? resolved.approved === false
-      ? "skipped"
-      : "submitted"
-    : localDone;
-
-  const toggleOption = (qIdx: number, label: string, multi?: boolean) => {
-    if (doneState) return;
-    setSelected((prev) => {
-      const cur = prev[qIdx] || [];
-      if (!multi) {
-        return { ...prev, [qIdx]: [label] };
-      }
-      const next = cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label];
-      return { ...prev, [qIdx]: next };
-    });
-  };
-
-  const handleSubmit = async (approved: boolean) => {
-    if (!event.approval_id || submitting) return;
-    setSubmitting(true);
-    try {
-      const answers: Record<string, string> = {};
-      if (approved) {
-        questions.forEach((q, qi) => {
-          const picked = selected[qi] || [];
-          if (picked.length > 0) {
-            answers[String(qi)] = picked.join(", ");
-          } else if (customNote.trim()) {
-            answers[String(qi)] = customNote.trim();
-          } else if (q.options && q.options.length > 0) {
-            answers[String(qi)] = q.options[0].label;
-          }
-        });
-      }
-      const noteText =
-        customNote.trim() ||
-        Object.values(answers)
-          .filter(Boolean)
-          .join(" · ");
-      setLocalDone(approved ? "submitted" : "skipped");
-      await onApprove(event.approval_id, approved, noteText || undefined, approved ? answers : undefined);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <div
-      style={{
-        border: "1px solid var(--border)",
-        borderRadius: 12,
-        background: "var(--surface)",
-        padding: "14px 16px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 12,
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <Badge tone={doneState === "submitted" ? "success" : doneState === "skipped" ? "neutral" : "warning"}>
-            {doneState === "submitted" ? "Answered" : doneState === "skipped" ? "Skipped" : "Clarifying Question"}
-          </Badge>
-          <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-            {event.tool_name || "HILOOP Question"} · {questions.length} {questions.length === 1 ? "item" : "items"}
-          </span>
-        </div>
-      </div>
-
-      {questions.map((q, qi) => {
-        const picked = selected[qi] || [];
-        return (
-          <div key={qi} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text)" }}>
-              {questions.length > 1 ? `${qi + 1}. ` : ""}
-              {q.header ? `${q.header}: ` : ""}
-              {q.question}
-            </div>
-            {q.options && q.options.length > 0 && (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                {q.options.map((opt, oi) => {
-                  const active = picked.includes(opt.label);
-                  return (
-                    <Button
-                      key={oi}
-                      size="sm"
-                      variant={active ? "primary" : "secondary"}
-                      disabled={Boolean(doneState)}
-                      onClick={() => toggleOption(qi, opt.label, q.multi_select)}
-                      title={opt.description || opt.label}
-                    >
-                      {opt.label}
-                    </Button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        );
-      })}
-
-      {doneState && resolved?.content ? (
-        <div style={{ fontSize: 12.5, color: "var(--muted)", whiteSpace: "pre-wrap" }}>{resolved.content}</div>
-      ) : !doneState ? (
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <input
-            type="text"
-            value={customNote}
-            onChange={(e) => setCustomNote(e.target.value)}
-            placeholder="Optional custom answer or clarification…"
-            style={{
-              flex: "1 1 220px",
-              height: 32,
-              padding: "0 10px",
-              borderRadius: 8,
-              border: "1px solid var(--border)",
-              background: "var(--canvas, var(--page))",
-              color: "var(--text)",
-              fontSize: 12.5,
-            }}
-          />
-          <Button size="sm" variant="primary" loading={submitting} onClick={() => handleSubmit(true)}>
-            Submit Answer
-          </Button>
-          <Button size="sm" variant="ghost" disabled={submitting} onClick={() => handleSubmit(false)}>
-            Skip
-          </Button>
-        </div>
-      ) : null}
-    </div>
-  );
-};
-
 function buildSegments(events: TranscriptEvent[]): Segment[] {
   const segments: Segment[] = [];
   const toolIndexByID = new Map<string, MergedTool>();
   let lastToolRef: MergedTool | null = null;
 
   for (const ev of events) {
+    if (ev.kind === "thinking_summary") {
+      const txt = (ev.content || "").trim();
+      if (!txt) continue;
+      const step: ThinkingStep = { kind: "step", label: txt.split("\n")[0].slice(0, 120) };
+      const prev = segments[segments.length - 1];
+      if (prev && prev.type === "thinking_group") {
+        prev.steps.push(step);
+      } else {
+        segments.push({ type: "thinking_group", steps: [step] });
+      }
+      continue;
+    }
+
     if (ev.kind === "tool_call") {
       const nameLower = (ev.tool_name || "").toLowerCase();
       if (nameLower === "tool_result" || nameLower === "tool_output") {
@@ -637,10 +625,6 @@ function buildSegments(events: TranscriptEvent[]): Segment[] {
       } else {
         segments.push({ type: "tool_group", tools: [item] });
       }
-      continue;
-    }
-
-    if (ev.kind === "thinking_summary") {
       continue;
     }
 

@@ -6,6 +6,7 @@ import { MarkdownContent } from "../lib/markdown";
 import { formatBytes } from "./CommandPalette";
 import { Badge } from "./ui/badge-clean";
 import { Button } from "./ui/button-clean";
+import { Card } from "./ui/card-clean";
 import { CodeBlock } from "./ui/code-block-clean";
 import { EmptyState } from "./ui/empty-state-clean";
 import { SegmentedControl } from "./ui/segmented-control-clean";
@@ -131,7 +132,7 @@ export const FileViewer: React.FC<Props> = ({
           </div>
         )}
         <div style={{ flex: 1, display: "grid", placeItems: "center", padding: 24 }}>
-          <div className="card" style={{ maxWidth: 460, display: "flex", flexDirection: "column", gap: 10 }}>
+          <Card style={{ maxWidth: 460, gap: 10 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--err)", fontWeight: 600 }}>
               <ShieldAlert size={18} />
               Access Restricted
@@ -139,7 +140,7 @@ export const FileViewer: React.FC<Props> = ({
             <div className="mono" style={{ fontSize: 12.5, color: "var(--text-2)" }}>
               {errorMsg}
             </div>
-          </div>
+          </Card>
         </div>
       </div>
     );
@@ -254,7 +255,7 @@ export const FileViewer: React.FC<Props> = ({
           </div>
         ) : file.encoding === "none" ? (
           <div style={{ display: "grid", placeItems: "center", height: "100%", padding: 24 }}>
-            <div className="card" style={{ maxWidth: 440, width: "100%", display: "flex", flexDirection: "column", gap: 10 }}>
+            <Card style={{ maxWidth: 440, width: "100%", gap: 10 }}>
               <div style={{ fontWeight: 600 }}>{file.name}</div>
               <div>
                 <Badge tone="neutral">{file.kind.toUpperCase()} · {file.mime_type}</Badge>
@@ -269,7 +270,7 @@ export const FileViewer: React.FC<Props> = ({
                   Download File
                 </Button>
               </div>
-            </div>
+            </Card>
           </div>
         ) : file.kind === "markdown" && viewMode === "primary" ? (
           <div style={{ maxWidth: 820, margin: "0 auto", padding: "22px 28px" }}>

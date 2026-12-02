@@ -4,6 +4,7 @@ import { apiFetch } from "../lib/rpc";
 import type { HostInfo, HostSummary } from "../types";
 import { Badge } from "./ui/badge-clean";
 import { Button } from "./ui/button-clean";
+import { Card } from "./ui/card-clean";
 import { CodeBlock } from "./ui/code-block-clean";
 import { Dialog } from "./ui/dialog-clean";
 import { EmptyState } from "./ui/empty-state-clean";
@@ -228,7 +229,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
         {createdNote && <Badge tone="success">{createdNote}</Badge>}
 
         {/* Create Connection from Schema */}
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <Card style={{ gap: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
             <Plus size={15} style={{ color: "var(--accent)" }} />
             New Entry Point Connection
@@ -361,7 +362,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
               </Button>
             </div>
           </form>
-        </div>
+        </Card>
 
         {selectedKind === "feishu" && (
           <SetupGuide
@@ -371,7 +372,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
         )}
 
         {/* Connections Table */}
-        <div className="card">
+        <Card>
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, marginBottom: 12 }}>
             <Webhook size={16} style={{ color: "var(--accent)" }} />
             Configured Connections
@@ -466,11 +467,11 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
               </tbody>
             </table>
           )}
-        </div>
+        </Card>
 
         {/* Inspector & Card 2.0 Simulation */}
         {inspectEntry && (
-          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <Card style={{ gap: 12 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
                 Inspector · {inspectEntry.name}
@@ -552,7 +553,7 @@ export const EntryPointsView: React.FC<Props> = ({ hosts, activeHostId, hostInfo
                 </tbody>
               </table>
             )}
-          </div>
+          </Card>
         )}
       </div>
 

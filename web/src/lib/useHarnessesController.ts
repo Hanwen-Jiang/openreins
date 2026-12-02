@@ -1,0 +1,436 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { HostRPCClient } from "./rpc";
+import { matchRootForCWD } from "./workspaces";
+import type {
+  ActiveRun,
+  HarnessCatalog,
+  HarnessProbe,
+  HostInfo,
+  LiveHarnessEvent,
+  PromptAttachment,
+  SessionSummary,
+  TranscriptEvent,
+} from "../types";
+
+export interface HarnessesController {
+  probes: HarnessProbe[];
+  catalogs: HarnessCatalog[];
+  sessions: SessionSummary[];
+  runs: Record<string, ActiveRun>;
+  sessionsLoading: boolean;
+  probesLoading: boolean;
+  transcriptLoading: boolean;
+  selectedSession: SessionSummary | null;
+  selectedRunId: string;
+  activeRun: ActiveRun | null;
+  displayedEvents: TranscriptEvent[];
+  isActiveRunning: boolean;
+  harness: string;
+  scope: string;
+  rootId: string;
+  submitting: boolean;
+  err: string;
+  setScope: (s: string) => void;
+  setRootId: (r: string) => void;
+  setErr: (msg: string) => void;
+  changeHarness: (h: string) => void;
+  loadAll: (forceProbeRefresh?: boolean) => void;
+  openSession: (s: SessionSummary) => Promise<void>;
+  openRun: (runId: string) => void;
+  startNewThread: (presetHarness?: string, presetRootId?: string, presetScope?: string) => void;
+  submitComposerRun: (payload: {
+    prompt: string;
+    model: string;
+    effort: string;
+    permissionMode: string;
+    attachments: PromptAttachment[];
+    autoReview?: boolean;
+    reviewerHarness?: string;
+  }) => Promise<void>;
+  triggerReview: (targetReviewer?: string) => Promise<void>;
+  applyReviewFix: (extraNote?: string) => Promise<void>;
+  dismissReview: () => Promise<void>;
+  approveTool: (
+    approvalId: string,
+    approved: boolean,
+    note?: string,
+    answers?: Record<string, string>
+  ) => Promise<void>;
+  cancelRun: (runId: string) => Promise<void>;
+  handoffRun: (payload: {
+    target_harness: string;
+    target_scope: string;
+    root_id: string;
+    mode: "review" | "continue";
+    instruction: string;
+  }) => Promise<void>;
+}
+
+export function useHarnessesController(
+  rpc: HostRPCClient | null,
+  hostInfo: HostInfo | null
+): HarnessesController {
+  const [probes, setProbes] = useState<HarnessProbe[]>([]);
+  const [catalogs, setCatalogs] = useState<HarnessCatalog[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [runs, setRuns] = useState<Record<string, ActiveRun>>({});
+
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [probesLoading, setProbesLoading] = useState(false);
+  const [transcriptLoading, setTranscriptLoading] = useState(false);
+
+  const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string>("");
+  const selectedRunIdRef = useRef("");
+  selectedRunIdRef.current = selectedRunId;
+  const runsRef = useRef<Record<string, ActiveRun>>({});
+  runsRef.current = runs;
+  const [transcript, setTranscript] = useState<TranscriptEvent[]>([]);
+
+  const [harness, setHarness] = useState("antigravity");
+  const [scope, setScope] = useState(hostInfo?.scopes[0]?.name || "wsl");
+  const [rootId, setRootId] = useState(hostInfo?.roots[0]?.id || "");
+  const [submitting, setSubmitting] = useState(false);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    if (hostInfo?.scopes?.length && !hostInfo.scopes.some((s) => s.name === scope)) {
+      setScope(hostInfo.scopes[0].name);
+    }
+    if (hostInfo?.roots?.length && !hostInfo.roots.some((r) => r.id === rootId)) {
+      setRootId(hostInfo.roots[0].id);
+    }
+  }, [hostInfo]);
+
+  const loadAll = (forceProbeRefresh = false) => {
+    if (!rpc) return;
+    setSessionsLoading(true);
+    setProbesLoading(true);
+
+    rpc
+      .call<{ sessions: SessionSummary[] }>("harness.sessions", { limit: 120 })
+      .then((sRes) => setSessions(sRes.sessions || []))
+      .catch((ex: any) => setErr(ex.message || "Failed to list sessions"))
+      .finally(() => setSessionsLoading(false));
+
+    rpc
+      .call<{ catalogs: HarnessCatalog[] }>("harness.catalog", {})
+      .then((cRes) => setCatalogs(cRes.catalogs || []))
+      .catch(() => {});
+
+    rpc
+      .call<{ runs: ActiveRun[] }>("harness.active_runs", {})
+      .then((rRes) => {
+        const rMap: Record<string, ActiveRun> = {};
+        for (const r of rRes.runs || []) rMap[r.run_id] = r;
+        setRuns(rMap);
+      })
+      .catch(() => {});
+
+    rpc
+      .call<{ harnesses: HarnessProbe[] }>("harness.probe", { refresh: forceProbeRefresh })
+      .then((pRes) => setProbes(pRes.harnesses || []))
+      .catch(() => {})
+      .finally(() => setProbesLoading(false));
+  };
+
+  useEffect(() => {
+    setSelectedSession(null);
+    setSelectedRunId("");
+    setTranscript([]);
+    setRuns({});
+    loadAll(false);
+  }, [rpc]);
+
+  useEffect(() => {
+    if (!rpc) return;
+    return rpc.onNotification((n) => {
+      if (n.method === "harness.event") {
+        const ev = n.params as LiveHarnessEvent;
+        const curSelId = selectedRunIdRef.current;
+        const curSelRun = curSelId ? runsRef.current[curSelId] : undefined;
+        setRuns((prev) => {
+          const cur = prev[ev.run_id] || {
+            run_id: ev.run_id,
+            harness: ev.harness,
+            scope: ev.scope,
+            session_id: ev.session_id,
+            status: ev.status || "running",
+            events: [],
+            started_at: Math.floor(Date.now() / 1000),
+          };
+          const nextEvents = ev.event?.kind ? [...cur.events, ev.event] : cur.events;
+          return {
+            ...prev,
+            [ev.run_id]: {
+              ...cur,
+              session_id: ev.session_id || cur.session_id,
+              status: ev.status || cur.status,
+              events: nextEvents,
+              pipeline_role: ev.pipeline_role ?? cur.pipeline_role,
+              auto_review: ev.auto_review ?? cur.auto_review,
+              reviewer_harness: ev.reviewer_harness ?? cur.reviewer_harness,
+              origin_harness: ev.origin_harness ?? cur.origin_harness,
+              origin_session_id: ev.origin_session_id ?? cur.origin_session_id,
+              origin_scope: ev.origin_scope ?? cur.origin_scope,
+              linked_run_id: ev.linked_run_id || cur.linked_run_id,
+              review_dismissed: ev.review_dismissed ?? cur.review_dismissed,
+            },
+          };
+        });
+        if (
+          ev.pipeline_role === "reviewer" &&
+          ev.run_id !== curSelId &&
+          curSelRun &&
+          (curSelRun.linked_run_id === ev.run_id ||
+            (ev.origin_session_id && curSelRun.session_id === ev.origin_session_id))
+        ) {
+          setSelectedRunId(ev.run_id);
+        }
+      }
+    });
+  }, [rpc]);
+
+  const changeHarness = (nextH: string) => {
+    setHarness(nextH);
+    const cat = catalogs.find((c) => c.harness === nextH);
+    if (cat?.locked_scope) {
+      setScope(cat.locked_scope);
+    }
+  };
+
+  const openSession = async (s: SessionSummary) => {
+    if (!rpc) return;
+    setSelectedRunId("");
+    setSelectedSession(s);
+    changeHarness(s.harness);
+    if (s.scope) setScope(s.scope);
+    const matchedRoot = matchRootForCWD(s.cwd, hostInfo?.roots || []);
+    if (matchedRoot) setRootId(matchedRoot.id);
+    setErr("");
+    setTranscript([]);
+    setTranscriptLoading(true);
+    try {
+      const res = await rpc.call<{ events: TranscriptEvent[] }>("harness.transcript", {
+        harness: s.harness,
+        scope: s.scope,
+        session_id: s.id,
+      });
+      setTranscript(res.events || []);
+    } catch (ex: any) {
+      setTranscript([]);
+      setErr(ex.message || "Failed to load transcript");
+    } finally {
+      setTranscriptLoading(false);
+    }
+  };
+
+  const openRun = (runId: string) => {
+    const r = runs[runId];
+    setSelectedSession(null);
+    setSelectedRunId(runId);
+    setErr("");
+    if (r) {
+      changeHarness(r.harness);
+      if (r.scope) setScope(r.scope);
+      if (r.root_id) setRootId(r.root_id);
+    }
+  };
+
+  const startNewThread = (
+    presetHarness?: string,
+    presetRootId?: string,
+    presetScope?: string
+  ) => {
+    setSelectedRunId("");
+    setSelectedSession(null);
+    setTranscript([]);
+    setErr("");
+    if (presetHarness) changeHarness(presetHarness);
+    if (presetRootId) setRootId(presetRootId);
+    if (presetScope) setScope(presetScope);
+  };
+
+  const activeRun = selectedRunId ? runs[selectedRunId] || null : null;
+
+  const submitComposerRun = async (payload: {
+    prompt: string;
+    model: string;
+    effort: string;
+    permissionMode: string;
+    attachments: PromptAttachment[];
+    autoReview?: boolean;
+    reviewerHarness?: string;
+  }) => {
+    if (!rpc) return;
+    setErr("");
+    setSubmitting(true);
+    try {
+      const res = await rpc.call<{ run: ActiveRun }>("harness.run", {
+        harness,
+        scope,
+        root_id: rootId,
+        session_id:
+          activeRun?.harness === harness && activeRun.session_id
+            ? activeRun.session_id
+            : selectedSession?.harness === harness
+              ? selectedSession.id
+              : "",
+        prompt: payload.prompt,
+        model: payload.model,
+        effort: payload.effort,
+        permission_mode: payload.permissionMode,
+        auto_review: payload.autoReview,
+        reviewer_harness: payload.reviewerHarness,
+        attachments: payload.attachments.map((a) => ({
+          name: a.name,
+          mime_type: a.mime_type,
+          data_b64: a.data_b64,
+          rel_path: a.rel_path,
+        })),
+      });
+      setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
+      setSelectedRunId(res.run.run_id);
+      setSelectedSession(null);
+    } catch (ex: any) {
+      setErr(ex.message || "Failed to launch harness run");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const triggerReview = async (targetReviewer?: string) => {
+    if (!rpc) return;
+    const srcRun = selectedRunId ? runs[selectedRunId] : null;
+    const srcHarness = srcRun?.harness || selectedSession?.harness;
+    const srcSessionID = srcRun?.session_id || selectedSession?.id;
+    const srcScope = srcRun?.scope || selectedSession?.scope || scope;
+    const srcRoot = srcRun?.root_id || rootId;
+    if (!srcHarness || !srcSessionID) return;
+    const revH = targetReviewer || (srcHarness === "codex" ? "claude-code" : "codex");
+    setErr("");
+    try {
+      const res = await rpc.call<{ run: ActiveRun }>("harness.handoff", {
+        source_harness: srcHarness,
+        source_session_id: srcSessionID,
+        source_scope: srcScope,
+        target_harness: revH,
+        target_scope: scope,
+        root_id: srcRoot,
+        mode: "review",
+        origin_harness: srcHarness,
+        origin_session_id: srcSessionID,
+        origin_scope: srcScope,
+      });
+      setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
+      setSelectedRunId(res.run.run_id);
+      setSelectedSession(null);
+    } catch (ex: any) {
+      setErr(ex.message || "Failed to trigger cross-harness review");
+    }
+  };
+
+  const applyReviewFix = async (extraNote?: string) => {
+    if (!rpc || !activeRun) return;
+    setErr("");
+    try {
+      const res = await rpc.call<{ run: ActiveRun }>("harness.apply_review_fix", {
+        review_run_id: activeRun.run_id,
+        writer_harness: activeRun.origin_harness,
+        writer_session_id: activeRun.origin_session_id,
+        writer_scope: activeRun.origin_scope,
+        root_id: activeRun.root_id || rootId,
+        extra_note: extraNote,
+      });
+      setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
+      setSelectedRunId(res.run.run_id);
+      setSelectedSession(null);
+    } catch (ex: any) {
+      setErr(ex.message || "Failed to send review feedback for fixing");
+    }
+  };
+
+  const dismissReview = async () => {
+    if (!rpc || !activeRun) return;
+    await rpc.call("harness.dismiss_review", { review_run_id: activeRun.run_id }).catch(() => {});
+    setRuns((prev) => {
+      const cur = prev[activeRun.run_id];
+      if (!cur) return prev;
+      return { ...prev, [activeRun.run_id]: { ...cur, review_dismissed: true } };
+    });
+  };
+
+  const approveTool = async (
+    approvalId: string,
+    approved: boolean,
+    note?: string,
+    answers?: Record<string, string>
+  ) => {
+    if (!rpc) return;
+    await rpc.call("harness.approve", { approval_id: approvalId, approved, note, answers }).catch(() => {});
+  };
+
+  const cancelRun = async (runId: string) => {
+    if (!rpc) return;
+    await rpc.call("harness.cancel", { run_id: runId }).catch(() => {});
+  };
+
+  const handoffRun = async (payload: {
+    target_harness: string;
+    target_scope: string;
+    root_id: string;
+    mode: "review" | "continue";
+    instruction: string;
+  }) => {
+    if (!rpc) return;
+    const res = await rpc.call<{ run: ActiveRun }>("harness.handoff", {
+      source_harness: activeRun?.harness || selectedSession?.harness || harness,
+      source_session_id: activeRun?.session_id || selectedSession?.id || "",
+      source_scope: activeRun?.scope || selectedSession?.scope || scope,
+      ...payload,
+    });
+    setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
+    setSelectedRunId(res.run.run_id);
+    setSelectedSession(null);
+  };
+
+  const displayedEvents = activeRun ? activeRun.events : transcript;
+  const isActiveRunning = activeRun
+    ? activeRun.status === "running" || activeRun.status === "waiting_approval"
+    : false;
+
+  return {
+    probes,
+    catalogs,
+    sessions,
+    runs,
+    sessionsLoading,
+    probesLoading,
+    transcriptLoading,
+    selectedSession,
+    selectedRunId,
+    activeRun,
+    displayedEvents,
+    isActiveRunning,
+    harness,
+    scope,
+    rootId,
+    submitting,
+    err,
+    setScope,
+    setRootId,
+    setErr,
+    changeHarness,
+    loadAll,
+    openSession,
+    openRun,
+    startNewThread,
+    submitComposerRun,
+    triggerReview,
+    applyReviewFix,
+    dismissReview,
+    approveTool,
+    cancelRun,
+    handoffRun,
+  };
+}

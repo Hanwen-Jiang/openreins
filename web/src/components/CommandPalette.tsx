@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   Bot,
   FileText,
   Folder,
@@ -21,7 +22,7 @@ interface Props {
   rootId: string;
   theme: "dark" | "light";
   onSelectPath: (path: string, isDir: boolean) => void;
-  onNavigateTab: (tab: "workbench" | "harnesses" | "entries" | "roots") => void;
+  onNavigateTab: (tab: "assistant" | "fleet" | "workbench" | "entries" | "roots") => void;
   onOpenPair: () => void;
   onToggleTheme: () => void;
   onAskAssistant?: (prompt: string) => void;
@@ -68,11 +69,18 @@ export const CommandPalette: React.FC<Props> = ({
         label: "Quick Switch",
         commands: [
           {
-            id: "nav:harnesses",
-            label: "AI Harnesses & Sessions",
+            id: "nav:assistant",
+            label: "Assistant & Threads",
             hint: "View",
             icon: <Bot size={15} />,
             keywords: "agent chat antigravity claude codex",
+          },
+          {
+            id: "nav:fleet",
+            label: "Agent Fleet & Mission Control",
+            hint: "View",
+            icon: <Activity size={15} />,
+            keywords: "fleet inbox handoff pipeline",
           },
           {
             id: "nav:workbench",
@@ -156,7 +164,8 @@ export const CommandPalette: React.FC<Props> = ({
               return;
             }
             if (id === "nav:workbench") onNavigateTab("workbench");
-            else if (id === "nav:harnesses") onNavigateTab("harnesses");
+            else if (id === "nav:assistant") onNavigateTab("assistant");
+            else if (id === "nav:fleet") onNavigateTab("fleet");
             else if (id === "nav:entries") onNavigateTab("entries");
             else if (id === "nav:roots") onNavigateTab("roots");
             else if (id === "act:pair") onOpenPair();

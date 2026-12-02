@@ -2,9 +2,7 @@ package harness
 
 import (
 	"context"
-	"encoding/json"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -438,280 +436,7 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 
 // BuildCatalogs returns tailored model, effort, permission, and action catalogs for every harness.
 func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
-	agModels, agDefModel, agDefEffort := buildAntigravityModelCatalog(probeAntigravityAvailableModels(scopes))
-
-	codexModels := loadCodexModelsCatalog(scopes)
-	defaultCodex := ""
-	defaultCodexEffort := "high"
-	if len(codexModels) > 0 {
-		defaultCodex = codexModels[0].ID
-		if codexModels[0].DefaultEffort != "" {
-			defaultCodexEffort = codexModels[0].DefaultEffort
-		}
-	}
-
-	dshLockedScope := ""
-	if scopes != nil && scopes.HasScope("windows") {
-		dshLockedScope = "windows"
-	}
-
-	return []HarnessCatalog{
-		{
-			Harness:       "antigravity",
-			Models:        agModels,
-			DefaultModel:  agDefModel,
-			DefaultEffort: agDefEffort,
-			Permissions: []PermissionOption{
-				{ID: "request_review", Label: "Request Review", Description: "Every command requires approval.", Icon: "eye"},
-				{ID: "default", Label: "Default", Description: "Ask before sensitive operations.", Icon: "lock"},
-				{ID: "auto", Label: "Auto", Description: "Automatically decide if commands run.", Icon: "shield"},
-				{ID: "turbo", Label: "Turbo", Description: "Run all commands without restrictions.", Badge: "Default", Icon: "shield-alert"},
-			},
-			DefaultPermission: "turbo",
-			Actions: []SlashAction{
-				{Command: "/plan", Label: "Plan First", Description: "Draft an implementation plan before editing"},
-				{Command: "/pipeline", Label: "Write → Review", Description: "Implement changes, then auto-handoff for cross-harness review"},
-				{Command: "/boost", Label: "Deep Boost", Description: "Deep analysis and rigorous verification"},
-				{Command: "/goal", Label: "Goal Loop", Description: "Keep iterating until the objective is verified"},
-				{Command: "/grill-me", Label: "Grill Me", Description: "Clarify ambiguous design decisions interactively"},
-				{Command: "/teamwork", Label: "Teamwork", Description: "Coordinate subagents for multi-part work"},
-				{Command: "/compact", Label: "Compact Context", Description: "Summarize prior context cleanly"},
-				{Command: "/browser", Label: "Browser Check", Description: "Verify UI behavior in live browser"},
-			},
-		},
-		{
-			Harness:       "codex",
-			Models:        codexModels,
-			DefaultModel:  defaultCodex,
-			DefaultEffort: defaultCodexEffort,
-			Permissions: []PermissionOption{
-				{ID: "plan", Label: "Read-Only Plan", Description: "Inspect and plan without modifying workspace files.", Icon: "eye"},
-				{ID: "hitl", Label: "On-Request Approval", Description: "Edit workspace; ask before running untrusted commands.", Badge: "Default", Icon: "lock"},
-				{ID: "workspace-write", Label: "Full Auto (Sandbox)", Description: "Edit files and run sandboxed commands automatically.", Icon: "shield"},
-				{ID: "auto", Label: "Full Access (Bypass)", Description: "Run all commands without sandbox or approval prompts.", Icon: "shield-alert"},
-			},
-			DefaultPermission: "hitl",
-			Actions: []SlashAction{
-				{Command: "/review", Label: "Code Review", Description: "Review uncommitted changes or current branch"},
-				{Command: "/pipeline", Label: "Write → Review", Description: "Implement changes, then auto-handoff for cross-harness review"},
-				{Command: "/grill-me", Label: "Grill Me", Description: "Clarify design decisions step-by-step"},
-				{Command: "/diff", Label: "Inspect Diff", Description: "Summarize git diff and changed files"},
-				{Command: "/compact", Label: "Compact Thread", Description: "Condense conversation context"},
-				{Command: "/init", Label: "Generate AGENTS.md", Description: "Bootstrap repo coding instructions"},
-			},
-		},
-		{
-			Harness: "claude-code",
-			Models: []ModelOption{
-				{ID: "", Label: "Default (Profile)", Category: "Claude Code Models", Description: "Uses your host Claude Code profile default", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "max"}},
-				{ID: "claude-opus-4-8", Label: "Claude Opus 4.8", Category: "Claude Code Models", Description: "Maximum architectural reasoning & complex code review", Badge: "Max", Speed: 2, Quality: 5, Cost: 5, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "max"}},
-				{ID: "claude-sonnet-4-8", Label: "Claude Sonnet 4.8", Category: "Claude Code Models", Description: "Balanced speed & strong daily coding", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
-				{ID: "claude-haiku-4-5-20251001", Label: "Claude Haiku 4.5", Category: "Claude Code Models", Description: "Fast, low-cost execution & edits", Speed: 5, Quality: 3, Cost: 1, DefaultEffort: "low", Efforts: []string{"low", "medium", "high"}},
-			},
-			DefaultModel:  "",
-			DefaultEffort: "high",
-			Permissions: []PermissionOption{
-				{ID: "plan", Label: "Plan Mode", Description: "Read-only exploration and planning (--permission-mode plan).", Icon: "eye"},
-				{ID: "hitl", Label: "Default (Ask)", Description: "Ask via remote OpenReins HITL before running tools.", Badge: "Default", Icon: "lock"},
-				{ID: "acceptEdits", Label: "Accept Edits", Description: "Auto-accept file edits; ask before bash commands.", Icon: "shield"},
-				{ID: "auto", Label: "Bypass Permissions", Description: "Run all tools without prompts (--dangerously-skip-permissions).", Icon: "shield-alert"},
-			},
-			DefaultPermission: "hitl",
-			Actions: []SlashAction{
-				{Command: "/compact", Label: "Compact", Description: "Summarize conversation history to save context"},
-				{Command: "/pipeline", Label: "Write → Review", Description: "Implement changes, then auto-handoff for cross-harness review"},
-				{Command: "/grill-me", Label: "Grill Me", Description: "Clarify design decisions interactively"},
-				{Command: "/review", Label: "Review", Description: "Audit changes for bugs and edge cases"},
-				{Command: "/init", Label: "Init CLAUDE.md", Description: "Create project memory guide"},
-				{Command: "/doctor", Label: "Doctor", Description: "Check workspace & toolchain diagnostics"},
-			},
-		},
-		{
-			Harness: "dsh",
-			Models: []ModelOption{
-				{ID: "", Label: "DeepSeek Default", Category: "DeepSeek Harness Models", Description: "Active Windows host DeepSeek configuration", Speed: 4, Quality: 4, Cost: 2},
-				{ID: "deepseek-reasoner", Label: "DeepSeek R1 Reasoner", Category: "DeepSeek Harness Models", Description: "Chain-of-thought analytical reasoning", Badge: "New", Speed: 3, Quality: 5, Cost: 2, DefaultEffort: "high", Efforts: []string{"medium", "high"}},
-				{ID: "deepseek-chat", Label: "DeepSeek V3 Chat", Category: "DeepSeek Harness Models", Description: "Fast direct coding (fixed profile, no effort tiers)", Speed: 5, Quality: 4, Cost: 1},
-			},
-			DefaultModel: "",
-			Permissions: []PermissionOption{
-				{ID: "plan", Label: "Read-Only Inspect", Description: "Inspect and analyze without modifying files.", Icon: "eye"},
-				{ID: "hitl", Label: "Standard", Description: "Default workspace execution policy.", Icon: "lock"},
-				{ID: "auto", Label: "Turbo Auto", Description: "Execute Windows runtime commands automatically.", Badge: "Default", Icon: "shield-alert"},
-			},
-			DefaultPermission: "auto",
-			LockedScope:       dshLockedScope,
-			Actions: []SlashAction{
-				{Command: "/plan", Label: "Plan", Description: "Outline steps before changing files"},
-				{Command: "/review", Label: "Review", Description: "Review recent changes in workspace"},
-			},
-		},
-		{
-			Harness: "opencode",
-			Models: []ModelOption{
-				{ID: "", Label: "Configured Provider", Category: "OpenCode Providers", Description: "Uses OpenCode local provider default", Speed: 4, Quality: 4, Cost: 3},
-				{ID: "anthropic/claude-opus-4-8", Label: "Claude Opus 4.8", Category: "OpenCode Providers", Description: "Anthropic Opus via OpenCode", Speed: 2, Quality: 5, Cost: 5},
-				{ID: "anthropic/claude-sonnet-4-8", Label: "Claude Sonnet 4.8", Category: "OpenCode Providers", Description: "Anthropic Sonnet via OpenCode", Speed: 4, Quality: 4, Cost: 3},
-				{ID: "openai/gpt-6-astra", Label: "GPT-6-Astra", Category: "OpenCode Providers", Description: "OpenAI Astra via OpenCode", Speed: 2, Quality: 5, Cost: 5},
-			},
-			DefaultModel: "",
-			Permissions: []PermissionOption{
-				{ID: "plan", Label: "Read-Only", Description: "Analyze workspace without modifying files.", Icon: "eye"},
-				{ID: "hitl", Label: "Standard", Description: "Run within authorized root scope.", Badge: "Default", Icon: "lock"},
-				{ID: "auto", Label: "Auto", Description: "Run tools without interactive pauses.", Icon: "shield-alert"},
-			},
-			DefaultPermission: "hitl",
-			Actions: []SlashAction{
-				{Command: "/review", Label: "Review", Description: "Review current workspace changes"},
-			},
-		},
-		{
-			Harness: "codebuddy",
-			Models: []ModelOption{
-				{ID: "", Label: "WorkBuddy Default"},
-			},
-			DefaultModel: "",
-			Permissions: []PermissionOption{
-				{ID: "plan", Label: "Plan Mode", Description: "Read-only exploration (--permission-mode plan).", Icon: "eye"},
-				{ID: "hitl", Label: "Standard", Description: "Interactive confirmation on sensitive tools.", Badge: "Default", Icon: "lock"},
-				{ID: "auto", Label: "Auto (-y)", Description: "Auto-approve execution in workspace.", Icon: "shield-alert"},
-			},
-			DefaultPermission: "hitl",
-			Actions: []SlashAction{
-				{Command: "/review", Label: "Review", Description: "Inspect repository state"},
-			},
-		},
-		{
-			Harness: "trae",
-			Models:  []ModelOption{{ID: "", Label: "Trae Default"}},
-			Permissions: []PermissionOption{
-				{ID: "hitl", Label: "Standard", Description: "Workspace-scoped execution.", Badge: "Default", Icon: "lock"},
-			},
-			DefaultPermission: "hitl",
-			LockedScope:       dshLockedScope,
-			Actions:           []SlashAction{},
-		},
-		{
-			Harness: "qoder",
-			Models:  []ModelOption{{ID: "", Label: "Qoder Default"}},
-			Permissions: []PermissionOption{
-				{ID: "hitl", Label: "Standard", Description: "Workspace-scoped execution.", Badge: "Default", Icon: "lock"},
-			},
-			DefaultPermission: "hitl",
-			Actions:           []SlashAction{},
-		},
-	}
-}
-
-func rateCodexModel(id string) (desc string, speed, quality, cost int) {
-	s := strings.ToLower(id)
-	switch {
-	case strings.Contains(s, "astra") || strings.Contains(s, "opus"):
-		return "Frontier flagship coding & architecture", 2, 5, 5
-	case strings.Contains(s, "sol") || strings.Contains(s, "terra"):
-		return "Workhorse model for coding & everyday tasks", 4, 5, 3
-	case strings.Contains(s, "luna") || strings.Contains(s, "mini"):
-		return "Fast responses for focused iterations", 5, 4, 2
-	case strings.Contains(s, "review"):
-		return "Specialized code review & static audit", 4, 5, 3
-	default:
-		return "OpenAI Codex reasoning model", 4, 4, 3
-	}
-}
-
-func loadCodexModelsCatalog(scopes *scope.Manager) []ModelOption {
-	var paths []string
-	if scopes != nil {
-		if scopes.WSLHome != "" {
-			paths = append(paths, filepath.Join(scopes.WSLHome, ".codex", "models_cache.json"))
-		}
-		if scopes.WinUserWSLPath != "" {
-			paths = append(paths, filepath.Join(scopes.WinUserWSLPath, ".codex", "models_cache.json"))
-		}
-		if scopes.WinUserProfile != "" && scopes.HostOS == "windows" {
-			paths = append(paths, filepath.Join(scopes.WinUserProfile, ".codex", "models_cache.json"))
-		}
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		paths = append(paths, filepath.Join(home, ".codex", "models_cache.json"))
-	}
-
-	seen := map[string]bool{}
-	var models []ModelOption
-	for _, p := range paths {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var doc struct {
-			Models []struct {
-				Slug                    string `json:"slug"`
-				ID                      string `json:"id"`
-				DisplayName             string `json:"display_name"`
-				Description             string `json:"description"`
-				DefaultReasoningLevel   string `json:"default_reasoning_level"`
-				SupportedReasoningLevel []struct {
-					Effort string `json:"effort"`
-				} `json:"supported_reasoning_levels"`
-			} `json:"models"`
-		}
-		if json.Unmarshal(raw, &doc) != nil {
-			continue
-		}
-		for _, m := range doc.Models {
-			id := firstNonEmpty(m.Slug, m.ID)
-			if id == "" || seen[id] {
-				continue
-			}
-			seen[id] = true
-			var efforts []string
-			for _, lv := range m.SupportedReasoningLevel {
-				if lv.Effort != "" {
-					efforts = append(efforts, lv.Effort)
-				}
-			}
-			defEff := m.DefaultReasoningLevel
-			if defEff == "" && len(efforts) > 0 {
-				defEff = efforts[minInt(2, len(efforts)-1)]
-			}
-			label := firstNonEmpty(m.DisplayName, id)
-			badge := ""
-			if strings.HasPrefix(id, "gpt-6") {
-				badge = "New"
-			}
-			desc, spd, qual, cost := rateCodexModel(id)
-			if d := strings.TrimSpace(m.Description); d != "" {
-				desc = d
-			}
-			models = append(models, ModelOption{
-				ID:            id,
-				Label:         label,
-				Description:   desc,
-				Category:      "OpenAI Codex Models",
-				Badge:         badge,
-				Speed:         spd,
-				Quality:       qual,
-				Cost:          cost,
-				DefaultEffort: defEff,
-				Efforts:       efforts,
-			})
-			if len(models) >= 10 {
-				return models
-			}
-		}
-		if len(models) > 0 {
-			return models
-		}
-	}
-
-	// Sensible fallback when models_cache.json isn't present
-	return []ModelOption{
-		{ID: "gpt-6-astra", Label: "GPT-6-Astra", Category: "OpenAI Codex Models", Description: "Frontier flagship coding & architecture", Badge: "New", Speed: 2, Quality: 5, Cost: 5, DefaultEffort: "ultra", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-		{ID: "gpt-6.1-sol", Label: "GPT-6.1-Sol", Category: "OpenAI Codex Models", Description: "Latest workhorse model for coding and everyday work", Badge: "New", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-		{ID: "gpt-6.1-terra", Label: "GPT-6.1 Terra", Category: "OpenAI Codex Models", Description: "High-capacity engineering & long-context reasoning", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-		{ID: "gpt-6-luna", Label: "GPT-6-Luna", Category: "OpenAI Codex Models", Description: "Fast iterations and everyday coding tasks", Speed: 5, Quality: 4, Cost: 2, DefaultEffort: "medium", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
-		{ID: "codex-auto-review", Label: "Codex Auto Review", Category: "OpenAI Codex Models", Description: "Dedicated code review & regression analysis", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "medium", Efforts: []string{"low", "medium", "high"}},
-	}
+	return BuildCatalogsCached(scopes, false)
 }
 
 // NormalizeCatalogEffort clamps or clears an effort string so it always matches the target model's supported tiers.
@@ -741,10 +466,18 @@ func NormalizeCatalogEffort(cat HarnessCatalog, modelID, effort string) string {
 			break
 		}
 	}
-	if matched == nil || len(matched.Efforts) == 0 {
+	eff := strings.ToLower(strings.TrimSpace(effort))
+	if matched == nil {
+		// Custom/Day-0 model IDs not yet in catalog pass valid effort strings through.
+		switch eff {
+		case "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+			return eff
+		}
 		return ""
 	}
-	eff := strings.ToLower(strings.TrimSpace(effort))
+	if len(matched.Efforts) == 0 {
+		return ""
+	}
 	for _, allowed := range matched.Efforts {
 		if allowed == eff {
 			return eff

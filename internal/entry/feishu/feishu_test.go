@@ -242,3 +242,65 @@ func TestExtractIncomingContentAndProjectRouting(t *testing.T) {
 		t.Fatalf("unexpected bound prefs: %+v", p)
 	}
 }
+
+func TestFeishuDocsSheetsAndExportRouting(t *testing.T) {
+	// 1. Prompt detection
+	if d, s := IsDocOrTablePrompt("把上面我可投的JD列表写一份文档发到这里呗"); !d || s {
+		t.Fatalf("expected wantsDoc=true wantsSheet=false, got d=%v s=%v", d, s)
+	}
+	if d, s := IsDocOrTablePrompt("帮我写一份文档顺便导出电子表格发群里"); !d || !s {
+		t.Fatalf("expected wantsDoc=true wantsSheet=true, got d=%v s=%v", d, s)
+	}
+
+	// 2. Artifact tag parsing
+	raw := "已为你整理完成。\n\n<OPENREINS_FEISHU_DOC title=\"JD 作战手册\">\n# P0 清单\n- **字节** [投递](https://jobs.bytedance.com/a?x=1&y=2)\n</OPENREINS_FEISHU_DOC>\n\n<OPENREINS_FEISHU_SHEET title=\"JD 汇总表\">[{\"name\":\"P0\",\"rows\":[[\"公司\",\"岗位\"],[\"字节\",\"AI Infra\"]]}]</OPENREINS_FEISHU_SHEET>"
+	clean, docs, sheets := ParseFeishuArtifacts(raw)
+	if strings.Contains(clean, "OPENREINS_FEISHU_") || clean != "已为你整理完成。" {
+		t.Fatalf("unexpected clean text: %q", clean)
+	}
+	if len(docs) != 1 || docs[0].Title != "JD 作战手册" {
+		t.Fatalf("unexpected docs: %+v", docs)
+	}
+	if len(sheets) != 1 || sheets[0].Title != "JD 汇总表" || len(sheets[0].Tabs) != 1 || len(sheets[0].Tabs[0].Rows) != 2 {
+		t.Fatalf("unexpected sheets: %+v", sheets)
+	}
+
+	// 3. Markdown -> Docx blocks (URL-escaped links, heading, bullet)
+	blocks := MarkdownToDocxBlocks(docs[0].Markdown)
+	if len(blocks) != 2 {
+		t.Fatalf("expected 2 docx blocks, got %d (%+v)", len(blocks), blocks)
+	}
+	encoded, _ := json.Marshal(blocks)
+	if !strings.Contains(string(encoded), "https%3A%2F%2Fjobs.bytedance.com") {
+		t.Fatalf("expected url.QueryEscape applied to Docx link URL: %s", string(encoded))
+	}
+
+	// 4. Markdown table extraction & SheetColName
+	mdTbl := "| Company | Role |\n|---|---|\n| OpenAI | Infra |\n| DeepSeek | Systems |"
+	tbls := ExtractMarkdownTables(mdTbl)
+	if len(tbls) != 1 || len(tbls[0]) != 3 || tbls[0][1][0] != "OpenAI" {
+		t.Fatalf("unexpected extracted tables: %+v", tbls)
+	}
+	if SheetColName(0) != "A" || SheetColName(25) != "Z" || SheetColName(26) != "AA" {
+		t.Fatalf("unexpected SheetColName values: %q %q %q", SheetColName(0), SheetColName(25), SheetColName(26))
+	}
+
+	// 5. Card 2.0 open_url button behavior
+	card := BuildActionCardV2("Doc Ready", "", "Done", "", "green", []ChoiceButton{{
+		Label: "打开飞书文档",
+		Type:  "primary",
+		URL:   "https://feishu.cn/docx/abc123",
+	}})
+	b, _ := json.Marshal(card)
+	if !strings.Contains(string(b), `"type":"open_url"`) || !strings.Contains(string(b), `"default_url":"https://feishu.cn/docx/abc123"`) {
+		t.Fatalf("expected open_url behavior on ChoiceButton card: %s", string(b))
+	}
+
+	// 6. Router commands for export_doc & models refresh
+	if p := ParseMessage("转飞书文档", nil, "antigravity", true); p == nil || p.Action != "export_doc" {
+		t.Fatalf("expected export_doc action for 转飞书文档, got %+v", p)
+	}
+	if p := ParseMessage("刷新模型", nil, "antigravity", true); p == nil || p.Action != "models" || !p.RefreshModels {
+		t.Fatalf("expected models refresh action for 刷新模型, got %+v", p)
+	}
+}

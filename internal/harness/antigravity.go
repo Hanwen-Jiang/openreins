@@ -416,6 +416,12 @@ func (a *antigravityAdapter) GetTranscript(ctx context.Context, scopes *scope.Ma
 				events = append(events, TranscriptEvent{Index: idx, Kind: "user", Content: txt, Timestamp: ts})
 				idx++
 			}
+		case "SYSTEM_MESSAGE":
+			txt := extractSystemMessageUserPrompt(strVal(obj["content"]))
+			if txt != "" {
+				events = append(events, TranscriptEvent{Index: idx, Kind: "user", Content: txt, Timestamp: ts})
+				idx++
+			}
 		case "PLANNER_RESPONSE":
 			if tcalls, ok := obj["tool_calls"].([]any); ok {
 				for _, tc := range tcalls {
@@ -494,6 +500,7 @@ func (a *antigravityAdapter) StartRun(
 
 	convID := resolveAGConversationID(home, strings.TrimSpace(req.SessionID))
 	baselineIdx := 0
+	startMaxStep := -1
 	if convID == "" {
 		var created struct {
 			Conversation struct {
@@ -521,6 +528,7 @@ func (a *antigravityAdapter) StartRun(
 	} else {
 		existing, _ := a.GetTranscript(ctx, scopes, scopes.DefaultScope(), convID)
 		baselineIdx = len(existing)
+		startMaxStep, _, _ = inspectAGStepProgress(home, convID, -1)
 		agentapi := findFirstExisting(
 			filepath.Join(home, ".gemini", "antigravity", "bin", "agentapi"),
 			filepath.Join(home, ".local", "bin", "agentapi"),
@@ -550,6 +558,8 @@ func (a *antigravityAdapter) StartRun(
 		sentCount := baselineIdx
 		resumingAnswer := false
 		handledAskSteps := make(map[int]string)
+		idleStreak := 0
+		sawRunning := false
 
 		handleQuestionStep := func(step int, qItems []QuestionItem, argsStr, aprID string, isNativeModal bool) {
 			promptObj := ApprovalPrompt{
@@ -658,9 +668,12 @@ func (a *antigravityAdapter) StartRun(
 			}
 
 			curEvs, _ := a.GetTranscript(runCtx, scopes, scopes.DefaultScope(), convID)
+			nextMaxStep, _, _ := inspectAGStepProgress(home, convID, -1)
 			stateMu.Lock()
 			baselineIdx = len(curEvs)
 			sentCount = len(curEvs)
+			startMaxStep = nextMaxStep
+			idleStreak = 0
 			stateMu.Unlock()
 
 			replyMsg := FormatQuestionAnswersForAgent(qItems, answers, note, approved) + agRemoteProtocolBlock
@@ -722,6 +735,12 @@ func (a *antigravityAdapter) StartRun(
 				}
 				if dm.call(runCtx, "GetConversation", map[string]any{"conversationId": convID}, &stOut) == nil {
 					runState := stOut.State.RunState
+					if runState == "RUN_STATE_RUNNING" {
+						stateMu.Lock()
+						sawRunning = true
+						idleStreak = 0
+						stateMu.Unlock()
+					}
 					if orPending && broker != nil {
 						stateMu.Lock()
 						_, already := handledAskSteps[orStep]
@@ -746,9 +765,54 @@ func (a *antigravityAdapter) StartRun(
 						}
 					}
 
-					if runState == "RUN_STATE_IDLE" && sentCount > curBaseline && !isResuming && !orPending && !askPending {
-						emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "completed"})
-						return
+					stateMu.Lock()
+					curStartStep := startMaxStep
+					curIdleStreak := idleStreak
+					curSawRunning := sawRunning
+					stateMu.Unlock()
+					_, sawModelStep, lastHasTools := inspectAGStepProgress(home, convID, curStartStep)
+
+					if runState == "RUN_STATE_IDLE" && !isResuming && !orPending && !askPending && (sawModelStep || (curSawRunning && (sentCount > curBaseline || curIdleStreak >= 4))) {
+						curIdleStreak++
+						reqStreak := 1
+						if lastHasTools {
+							reqStreak = 3
+						}
+						stateMu.Lock()
+						idleStreak = curIdleStreak
+						stateMu.Unlock()
+
+						if curIdleStreak >= reqStreak {
+							// Settle 300ms so final PLANNER_RESPONSE text & tool outputs flush to disk before draining.
+							time.Sleep(300 * time.Millisecond)
+							var stChk struct {
+								State struct {
+									RunState string `json:"runState"`
+								} `json:"state"`
+							}
+							stillIdle := dm.call(runCtx, "GetConversation", map[string]any{"conversationId": convID}, &stChk) == nil && stChk.State.RunState == "RUN_STATE_IDLE"
+							_, _, _, orAfter := inspectAGOpenReinsQuestion(home, convID)
+							_, _, _, askAfter := inspectAGPendingQuestion(home, convID)
+							if !stillIdle || orAfter || askAfter {
+								stateMu.Lock()
+								idleStreak = 0
+								stateMu.Unlock()
+								continue
+							}
+							finalEvs, _ := a.GetTranscript(runCtx, scopes, scopes.DefaultScope(), convID)
+							stateMu.Lock()
+							for i := sentCount; i < len(finalEvs); i++ {
+								emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "running", Event: finalEvs[i]})
+							}
+							sentCount = len(finalEvs)
+							stateMu.Unlock()
+							emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "completed"})
+							return
+						}
+					} else if runState != "RUN_STATE_IDLE" {
+						stateMu.Lock()
+						idleStreak = 0
+						stateMu.Unlock()
 					}
 				}
 			}
@@ -892,6 +956,7 @@ func stripTagBlock(raw, openTag, closeTag string) string {
 func extractUserRequestBody(raw string) string {
 	raw = stripTagBlock(raw, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>")
 	raw = stripTagBlock(raw, "<OPENREINS_REMOTE_PROTOCOL>", "</OPENREINS_REMOTE_PROTOCOL>")
+	raw = stripTagBlock(raw, "<OPENREINS_FEISHU_DELIVERY>", "</OPENREINS_FEISHU_DELIVERY>")
 	for _, tag := range []string{"USER_REQUEST", "USER_INSTRUCTION"} {
 		openTag := "<" + tag + ">"
 		closeTag := "</" + tag + ">"
@@ -906,6 +971,64 @@ func extractUserRequestBody(raw string) string {
 		raw = raw[:idx]
 	}
 	return strings.TrimSpace(raw)
+}
+
+func extractSystemMessageUserPrompt(raw string) string {
+	if !strings.Contains(raw, "<SYSTEM_MESSAGE>") || !strings.Contains(raw, "sender=system") {
+		return ""
+	}
+	// Accept [Message] ... priority=MESSAGE_PRIORITY_HIGH content=<user message> injected by agentapi send-message
+	if !strings.Contains(raw, "priority=MESSAGE_PRIORITY_HIGH") {
+		return ""
+	}
+	idx := strings.Index(raw, "content=")
+	if idx < 0 {
+		return ""
+	}
+	body := raw[idx+len("content="):]
+	if end := strings.Index(body, "</SYSTEM_MESSAGE>"); end >= 0 {
+		body = body[:end]
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ""
+	}
+	for _, skipPfx := range []string{"[Notice]", "[plan review", "Task id ", "Subagent ", "BROWSER_HOST_FACTS", "[Scheduled"} {
+		if strings.HasPrefix(body, skipPfx) {
+			return ""
+		}
+	}
+	return extractUserRequestBody(body)
+}
+
+func inspectAGStepProgress(home, convID string, afterStep int) (maxStep int, sawModelStep bool, lastStepHasToolCalls bool) {
+	rows, fullByStep := inspectAGTranscriptSteps(home, convID)
+	maxStep = -1
+	if len(rows) == 0 {
+		return -1, false, false
+	}
+	var lastObj map[string]any
+	for _, obj := range rows {
+		step, _ := asInt(obj["step_index"])
+		if trunc, ok := obj["truncated_fields"].([]any); ok && len(trunc) > 0 {
+			if full, ok := fullByStep[step]; ok {
+				obj = full
+			}
+		}
+		if step >= maxStep {
+			maxStep = step
+			lastObj = obj
+		}
+		if step > afterStep && strVal(obj["type"]) == "PLANNER_RESPONSE" {
+			sawModelStep = true
+		}
+	}
+	if lastObj != nil && maxStep > afterStep && strVal(lastObj["type"]) == "PLANNER_RESPONSE" {
+		if tcalls, ok := lastObj["tool_calls"].([]any); ok && len(tcalls) > 0 {
+			lastStepHasToolCalls = true
+		}
+	}
+	return maxStep, sawModelStep, lastStepHasToolCalls
 }
 
 func resolveAGConversationID(home, rawID string) string {

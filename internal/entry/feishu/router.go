@@ -505,7 +505,7 @@ func isKnownHarnessName(raw string) bool {
 
 // DispatchPlan represents the parsed action from a Feishu message.
 type DispatchPlan struct {
-	Action          string // "help" | "hosts" | "roots" | "projects" | "project_group" | "sync_projects" | "bind_project" | "cd" | "use" | "models" | "model" | "mode" | "autoreview" | "review_last" | "sessions" | "handoff" | "clear" | "run"
+	Action          string // "help" | "hosts" | "roots" | "projects" | "project_group" | "sync_projects" | "bind_project" | "cd" | "use" | "models" | "model" | "mode" | "autoreview" | "review_last" | "export_doc" | "sessions" | "handoff" | "clear" | "run"
 	Mode            string // "new" | "continue_quoted" | "continue_id" | "continue_index" | "continue_last"
 	ExplicitNew     bool
 	Harness         string
@@ -517,6 +517,7 @@ type DispatchPlan struct {
 	Effort          string
 	PermissionMode  string
 	AutoReview      bool
+	RefreshModels   bool
 	ReviewerHarness string
 	Mentions        []string
 	Instruction     string
@@ -638,8 +639,12 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "use", Harness: normalizeHarnessAlias(rest)}
 		case "models":
 			p := &DispatchPlan{Action: "models"}
-			if rest != "" {
-				p.Harness = normalizeHarnessAlias(rest)
+			for _, f := range strings.Fields(rest) {
+				if strings.EqualFold(f, "refresh") || f == "刷新" {
+					p.RefreshModels = true
+				} else if p.Harness == "" {
+					p.Harness = normalizeHarnessAlias(f)
+				}
 			}
 			return p
 		case "model":
@@ -650,6 +655,8 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "autoreview", TargetHarness: strings.TrimSpace(rest)}
 		case "review", "review-last":
 			return &DispatchPlan{Action: "review_last", TargetHarness: normalizeHarnessAlias(rest)}
+		case "doc", "docx", "export-doc":
+			return &DispatchPlan{Action: "export_doc", Instruction: strings.TrimSpace(rest)}
 		case "pipeline", "pipe":
 			if strings.TrimSpace(rest) == "" {
 				return &DispatchPlan{Action: "autoreview"}
@@ -730,6 +737,8 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "sync_projects"}
 		case "models", "/models", "模型":
 			return &DispatchPlan{Action: "models"}
+		case "刷新模型", "models-refresh", "/models-refresh":
+			return &DispatchPlan{Action: "models", RefreshModels: true}
 		case "model", "/model":
 			return &DispatchPlan{Action: "models"}
 		case "mode", "/mode", "permissions", "/permissions":
@@ -738,12 +747,22 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "autoreview"}
 		case "review-last", "/review-last", "审阅":
 			return &DispatchPlan{Action: "review_last"}
+		case "转飞书文档", "发飞书文档", "生成飞书文档", "生成飞书云文档", "导出飞书文档", "/doc", "/docx", "doc":
+			return &DispatchPlan{Action: "export_doc"}
 		case "clear", "/clear":
 			return &DispatchPlan{Action: "clear"}
 		}
 		switch headLower {
 		case "/models", "models":
-			return &DispatchPlan{Action: "models", Harness: normalizeHarnessAlias(rest)}
+			p := &DispatchPlan{Action: "models"}
+			for _, f := range strings.Fields(rest) {
+				if strings.EqualFold(f, "refresh") || f == "刷新" {
+					p.RefreshModels = true
+				} else if p.Harness == "" {
+					p.Harness = normalizeHarnessAlias(f)
+				}
+			}
+			return p
 		case "/model", "model":
 			return parseModelPlan(rest)
 		case "/mode", "mode", "/permissions", "permissions":
@@ -752,6 +771,8 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "autoreview", TargetHarness: strings.TrimSpace(rest)}
 		case "/review-last", "review-last", "审阅":
 			return &DispatchPlan{Action: "review_last", TargetHarness: normalizeHarnessAlias(rest)}
+		case "转飞书文档", "发飞书文档", "生成飞书文档", "生成飞书云文档", "导出飞书文档", "/doc", "/docx":
+			return &DispatchPlan{Action: "export_doc", Instruction: rest}
 		case "/pipeline", "/pipe":
 			if strings.TrimSpace(rest) == "" {
 				return &DispatchPlan{Action: "autoreview"}

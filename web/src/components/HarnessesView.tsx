@@ -49,6 +49,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
     setScope,
     setRootId,
     changeHarness,
+    refreshCatalogs,
     submitComposerRun,
     triggerReview,
     applyReviewFix,
@@ -144,6 +145,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
                 onChangeHarness={changeHarness}
                 onChangeScope={setScope}
                 onChangeRoot={setRootId}
+                onRefreshCatalogs={refreshCatalogs}
                 onSubmitRun={submitComposerRun}
                 onCancelRun={() => activeRun && cancelRun(activeRun.run_id)}
               />
@@ -264,6 +266,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
         onChangeHarness={changeHarness}
         onChangeScope={setScope}
         onChangeRoot={setRootId}
+        onRefreshCatalogs={refreshCatalogs}
         onSubmitRun={submitComposerRun}
         onCancelRun={() => activeRun && cancelRun(activeRun.run_id)}
       />

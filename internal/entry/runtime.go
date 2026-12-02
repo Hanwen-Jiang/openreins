@@ -389,12 +389,27 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			if prefs.Harness != "" {
 				targetH = prefs.Harness
 			}
-			card, ids := c.buildModelsCard(chatID, targetH, firstString(prefs.Model, defaultModel), prefs.Effort)
+			card, ids := c.buildModelsCard(chatID, targetH, firstString(prefs.Model, defaultModel), prefs.Effort, false)
 			if chatID != "" {
 				c.sessions.SetModelCache(chatID, ids)
 			}
 			return json.Marshal(map[string]any{
 				"toast": map[string]any{"type": "info", "content": "Loaded models for " + targetH},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
+
+		case "reins_refresh_models":
+			targetH, _ := val["harness"].(string)
+			prefs := c.sessions.GetPrefs(chatID)
+			if targetH == "" {
+				targetH = firstString(prefs.Harness, defaultHarness)
+			}
+			card, ids := c.buildModelsCard(chatID, targetH, firstString(prefs.Model, defaultModel), prefs.Effort, true)
+			if chatID != "" {
+				c.sessions.SetModelCache(chatID, ids)
+			}
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "success", "content": fmt.Sprintf("已实时刷新 %s 模型列表 (%d)", targetH, len(ids))},
 				"card":  map[string]any{"type": "raw", "data": card},
 			})
 
@@ -581,6 +596,16 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			return json.Marshal(map[string]any{
 				"toast": map[string]any{"type": "info", "content": "已忽略本次 Review 建议"},
 				"card":  map[string]any{"type": "raw", "data": card},
+			})
+
+		case "reins_export_feishu_doc":
+			hName, _ := val["harness"].(string)
+			scName, _ := val["scope"].(string)
+			sid, _ := val["session_id"].(string)
+			rID, _ := val["root_id"].(string)
+			go c.exportSessionToFeishuAsync(client, chatID, "", hName, scName, sid, rID, "")
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": "正在生成飞书云文档并发送至群组…"},
 			})
 		}
 
@@ -832,7 +857,7 @@ func (c *HostEntryController) processFeishuMessage(
 		if plan.Harness != "" {
 			targetH = plan.Harness
 		}
-		card, ids := c.buildModelsCard(msg.ChatID, targetH, effModel, effEffort)
+		card, ids := c.buildModelsCard(msg.ChatID, targetH, effModel, effEffort, plan.RefreshModels)
 		c.sessions.SetModelCache(msg.ChatID, ids)
 		replyAndLog(card)
 		return
@@ -949,6 +974,32 @@ func (c *HostEntryController) processFeishuMessage(
 		binding := feishu.SessionBinding{Harness: run.Harness, Scope: run.Scope, SessionID: run.SessionID, RootID: effRoot}
 		c.sessions.Bind(binding, []string{msg.MessageID, replyMID}, msg.ThreadID, msg.RootID, msg.ChatID)
 		go c.watchRunToFeishu(client, binding, msg.ChatID, replyMID, msg.ThreadID, msg.RootID, livingDoc, "Code Review", run)
+		return
+
+	case "export_doc":
+		srcH, srcSc, srcSID, srcRoot := effHarness, defaultScope, "", effRoot
+		if quotedPtr != nil && quotedPtr.SessionID != "" {
+			srcH = firstString(quotedPtr.Harness, srcH)
+			srcSc = firstString(quotedPtr.Scope, srcSc)
+			srcSID = quotedPtr.SessionID
+			srcRoot = firstString(quotedPtr.RootID, srcRoot)
+		} else if prefs.PinnedSessionID != "" {
+			srcSID = prefs.PinnedSessionID
+		} else if last, ok := c.sessions.LastSession(msg.ChatID); ok && last.SessionID != "" {
+			srcH = firstString(last.Harness, srcH)
+			srcSc = firstString(last.Scope, srcSc)
+			srcSID = last.SessionID
+			srcRoot = firstString(last.RootID, srcRoot)
+		}
+		replyMID := replyAndLog(feishu.BuildCardV2(
+			"正在生成飞书云文档…",
+			fmt.Sprintf("%s · Session #%s", srcH, truncateID(srcSID)),
+			"_正在提取本轮输出与生成的 Markdown / CSV 表格，完成后自动发送到群组…_",
+			"OpenReins Feishu Docs Publisher",
+			"blue",
+			nil,
+		))
+		go c.exportSessionToFeishuAsync(client, msg.ChatID, replyMID, srcH, srcSc, srcSID, srcRoot, plan.Instruction)
 		return
 
 	case "sessions":
@@ -1086,13 +1137,14 @@ func (c *HostEntryController) processFeishuMessage(
 		}
 		autoRev := plan.AutoReview || prefs.AutoReview
 		revHarness := firstString(plan.ReviewerHarness, prefs.ReviewerHarness)
+		runPrompt := plan.Instruction + buildFeishuDeliveryPromptHint(plan.Instruction)
 		run, err := c.harnessMgr.StartRun(ctx, harness.RunRequest{
 			Harness:         hName,
 			Scope:           scName,
 			RootID:          effRoot,
 			SubPath:         effSubPath,
 			SessionID:       sid,
-			Prompt:          plan.Instruction,
+			Prompt:          runPrompt,
 			Model:           runModel,
 			Effort:          effEffort,
 			PermissionMode:  effPerm,
@@ -1169,6 +1221,7 @@ func (c *HostEntryController) watchRunToFeishu(
 	var textBuf strings.Builder
 	var errMsgs []string
 	toolCount := 0
+	seenTools := make(map[string]bool)
 	seenApproval := make(map[string]bool)
 	seenTextIdx := make(map[int]bool)
 	lastStatus := run.Status
@@ -1229,8 +1282,12 @@ func (c *HostEntryController) watchRunToFeishu(
 					}
 				}
 			case "tool_call":
-				if ev.Event.ToolStatus == "running" || ev.Event.ToolStatus == "" {
-					toolCount++
+				if ev.Event.ToolName != "tool_output" && ev.Event.ToolName != "tool_result" {
+					key := firstString(ev.Event.ToolID, fmt.Sprintf("idx_%d_%s", ev.Event.Index, ev.Event.ToolName))
+					if !seenTools[key] {
+						seenTools[key] = true
+						toolCount++
+					}
 				}
 			case "error":
 				if msg := strings.TrimSpace(ev.Event.Content); msg != "" {
@@ -1272,13 +1329,36 @@ func (c *HostEntryController) watchRunToFeishu(
 			}
 
 			if lastStatus == "completed" || lastStatus == "cancelled" || lastStatus == "error" {
-				finalBody := strings.TrimSpace(textBuf.String())
+				rawBody := strings.TrimSpace(textBuf.String())
+				cleanBody, taggedDocs, taggedSheets := feishu.ParseFeishuArtifacts(rawBody)
+				finalBody := cleanBody
+				var pubButtons []feishu.ChoiceButton
+				var pubSummary string
+
+				if lastStatus == "completed" && run.PipelineRole != "reviewer" {
+					runSnap, ok := c.harnessMgr.GetRun(run.RunID)
+					if !ok {
+						runSnap = run
+					}
+					pubButtons, pubSummary = c.publishFeishuRunArtifacts(
+						wctx, client, binding, chatID, replyMID, promptText,
+						rawBody, cleanBody, taggedDocs, taggedSheets, runSnap, false,
+					)
+				}
+
 				if len(errMsgs) > 0 {
 					errBlock := "```text\n" + strings.Join(errMsgs, "\n") + "\n```"
 					if finalBody == "" {
 						finalBody = "**Error**\n" + errBlock
 					} else {
 						finalBody += "\n\n**Error**\n" + errBlock
+					}
+				}
+				if pubSummary != "" {
+					if finalBody != "" {
+						finalBody += "\n\n" + pubSummary
+					} else {
+						finalBody = pubSummary
 					}
 				}
 				if finalBody == "" {
@@ -1337,12 +1417,14 @@ func (c *HostEntryController) watchRunToFeishu(
 					}
 				} else if run.AutoReview && run.PipelineRole == "writer" {
 					title = "Stage 1/2 Completed · " + binding.Harness
+					actionBtns = append(actionBtns, pubButtons...)
 				} else {
 					if run.PipelineRole == "fixer" {
 						title = "Fix Completed · " + binding.Harness
 					}
+					actionBtns = append(actionBtns, pubButtons...)
 					revH := harness.DefaultReviewerFor(binding.Harness)
-					actionBtns = []feishu.ChoiceButton{{
+					actionBtns = append(actionBtns, feishu.ChoiceButton{
 						Label: fmt.Sprintf("让 %s Review 改动", revH),
 						Type:  "default",
 						Value: map[string]any{
@@ -1354,7 +1436,21 @@ func (c *HostEntryController) watchRunToFeishu(
 							"root_id":           binding.RootID,
 							"reviewer_harness":  revH,
 						},
-					}}
+					})
+					if len(pubButtons) == 0 {
+						actionBtns = append(actionBtns, feishu.ChoiceButton{
+							Label: "生成飞书云文档",
+							Type:  "default",
+							Value: map[string]any{
+								"action":     "reins_export_feishu_doc",
+								"chat_id":    chatID,
+								"harness":    binding.Harness,
+								"scope":      binding.Scope,
+								"session_id": binding.SessionID,
+								"root_id":    binding.RootID,
+							},
+						})
+					}
 				}
 
 				chunks := feishu.ChunkMarkdownSafe(finalBody, 3200)
@@ -1427,13 +1523,17 @@ func (c *HostEntryController) watchRunToFeishu(
 	}
 }
 
-func (c *HostEntryController) findCatalog(harnessID string) (harness.HarnessCatalog, bool) {
-	for _, cat := range c.harnessMgr.Catalogs() {
+func (c *HostEntryController) findCatalogWithRefresh(harnessID string, refresh bool) (harness.HarnessCatalog, bool) {
+	for _, cat := range c.harnessMgr.CatalogsWithRefresh(refresh) {
 		if cat.Harness == harnessID {
 			return cat, true
 		}
 	}
 	return harness.HarnessCatalog{}, false
+}
+
+func (c *HostEntryController) findCatalog(harnessID string) (harness.HarnessCatalog, bool) {
+	return c.findCatalogWithRefresh(harnessID, false)
 }
 
 func (c *HostEntryController) buildHelpCard(chatID, activeHarness, activeRoot, activeProject, activeSubPath, activeModel, activeEffort, activePerm string) map[string]any {
@@ -1464,10 +1564,11 @@ func (c *HostEntryController) buildHelpCard(chatID, activeHarness, activeRoot, a
 	sb.WriteString("- `建群 <项目名|#N>` / `一键建群` — Auto-create project group chat & invite you\n")
 	sb.WriteString("- `hosts` / `roots` / `/reins cd <root_id>` — Host GPU/RAM status & workspace roots\n")
 	sb.WriteString("- `/reins use <harness>` or `@codex` / `@claude` / `@ag` — Switch active harness (or `@codex <task>` for one-off run)\n")
-	sb.WriteString("- `models` / `模型` / `/reins models` — Interactive Model Picker card\n")
+	sb.WriteString("- `models` / `模型` / `刷新模型` / `/reins models` — Interactive Model Picker card\n")
 	sb.WriteString("- `/model <id|#N> [effort]` — Set model & effort (`low`/`medium`/`high`/`xhigh`/`reset`)\n")
 	sb.WriteString("- `/mode [perm]` — List or set permission mode (`plan`/`default`/`hitl`/`auto`/`turbo`)\n")
 	sb.WriteString("- `sessions` / `/reins sessions` — Recent numbered sessions (`#1 <task>`, click Pin, or quote-reply card)\n")
+	sb.WriteString("- `转飞书文档` / `/doc` — Publish recent output & Markdown/CSV files as native Feishu Cloud Doc & Sheet to group\n")
 	sb.WriteString("- `/pipeline <task>` / `自动审阅` — Stage 1 Write → Stage 2 Cross-Harness Review (+ 1-Click Fix)\n")
 	sb.WriteString("- `审阅` / `/reins review` — Run read-only review on the latest or quoted session\n")
 	sb.WriteString("- `/reins handoff <harness> <task>` — Hand off quoted/last session to another harness\n")
@@ -1505,8 +1606,8 @@ func (c *HostEntryController) buildHelpCard(chatID, activeHarness, activeRoot, a
 	return feishu.BuildActionCardV2("OpenReins Remote Console", "Commands, Projects, Models & Media", sb.String(), "OpenReins v1", "blue", buttons)
 }
 
-func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel, activeEffort string) (map[string]any, []string) {
-	cat, ok := c.findCatalog(targetHarness)
+func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel, activeEffort string, refresh bool) (map[string]any, []string) {
+	cat, ok := c.findCatalogWithRefresh(targetHarness, refresh)
 	if !ok {
 		return feishu.BuildCardV2("Unknown Harness", targetHarness, fmt.Sprintf("No model catalog found for `%s`.", targetHarness), "", "orange", nil), nil
 	}
@@ -1527,12 +1628,18 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 	sb.WriteString("\n\n")
 
 	lastCategory := ""
+	const maxDisplayedModels = 24
 	addOption := func(opt harness.ModelOption) {
 		canon := strings.TrimPrefix(opt.ID, "orchestrator:")
 		if canon == "" || seen[canon] {
 			return
 		}
 		seen[canon] = true
+		ids = append(ids, canon)
+		idx := len(ids)
+		if idx > maxDisplayedModels {
+			return
+		}
 		if opt.Category != "" && opt.Category != lastCategory {
 			if lastCategory != "" {
 				sb.WriteByte('\n')
@@ -1540,8 +1647,6 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 			sb.WriteString(fmt.Sprintf("**%s**\n", opt.Category))
 			lastCategory = opt.Category
 		}
-		ids = append(ids, canon)
-		idx := len(ids)
 
 		var metaParts []string
 		isOrch := strings.HasPrefix(canon, "gemini-pro-orchestrator") || strings.Contains(strings.ToLower(opt.Category), "orchestrator")
@@ -1595,8 +1700,19 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 	}
 	if len(ids) == 0 {
 		sb.WriteString("_This harness uses its host profile default model._\n")
+	} else if len(ids) > maxDisplayedModels {
+		sb.WriteString(fmt.Sprintf("\n_… plus %d more live models (use `/model <id>` or Web Model Picker to search all %d models)_\n", len(ids)-maxDisplayedModels, len(ids)))
 	}
-	sb.WriteString("\nSwitch with button below or `/reins model #1` · `/model <id> [effort]` · `/model reset`")
+	sb.WriteString("\nSwitch with button below or `/reins model #1` · `/model <id> [effort]` · `/model reset` · `刷新模型`")
+	buttons = append(buttons, feishu.ChoiceButton{
+		Label: "刷新模型列表 · Refresh",
+		Type:  "default",
+		Value: map[string]any{
+			"action":  "reins_refresh_models",
+			"chat_id": chatID,
+			"harness": targetHarness,
+		},
+	})
 	return feishu.BuildActionCardV2("Model Picker · "+targetHarness, "Click a button or send `/model #N`", sb.String(), "OpenReins Remote Console", "blue", buttons), ids
 }
 

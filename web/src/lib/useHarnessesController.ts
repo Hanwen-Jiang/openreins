@@ -35,6 +35,7 @@ export interface HarnessesController {
   setErr: (msg: string) => void;
   changeHarness: (h: string) => void;
   loadAll: (forceProbeRefresh?: boolean) => void;
+  refreshCatalogs: () => Promise<void>;
   openSession: (s: SessionSummary) => Promise<void>;
   openRun: (runId: string) => void;
   startNewThread: (presetHarness?: string, presetRootId?: string, presetScope?: string) => void;
@@ -114,7 +115,7 @@ export function useHarnessesController(
       .finally(() => setSessionsLoading(false));
 
     rpc
-      .call<{ catalogs: HarnessCatalog[] }>("harness.catalog", {})
+      .call<{ catalogs: HarnessCatalog[] }>("harness.catalog", { refresh: forceProbeRefresh })
       .then((cRes) => setCatalogs(cRes.catalogs || []))
       .catch(() => {});
 
@@ -190,6 +191,18 @@ export function useHarnessesController(
       }
     });
   }, [rpc]);
+
+  const refreshCatalogs = async () => {
+    if (!rpc) return;
+    try {
+      const cRes = await rpc.call<{ catalogs: HarnessCatalog[] }>("harness.catalog", { refresh: true });
+      if (cRes?.catalogs?.length) {
+        setCatalogs(cRes.catalogs);
+      }
+    } catch {
+      // ignore transient refresh failure
+    }
+  };
 
   const changeHarness = (nextH: string) => {
     setHarness(nextH);
@@ -422,6 +435,7 @@ export function useHarnessesController(
     setErr,
     changeHarness,
     loadAll,
+    refreshCatalogs,
     openSession,
     openRun,
     startNewThread,

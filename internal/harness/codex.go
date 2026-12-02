@@ -632,6 +632,7 @@ func cleanCodexUserMessage(raw string) string {
 		"app-context",
 		"subagent_notification",
 		"turn_aborted",
+		"OPENREINS_FEISHU_DELIVERY",
 	} {
 		s = stripTagBlock(s, "<"+tag+">", "</"+tag+">")
 	}

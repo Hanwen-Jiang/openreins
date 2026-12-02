@@ -536,6 +536,7 @@ func cleanClaudeUserText(s string) string {
 		"command-message",
 		"command-args",
 		"local-command-stdout",
+		"OPENREINS_FEISHU_DELIVERY",
 	} {
 		s = stripTagBlock(s, "<"+tag+">", "</"+tag+">")
 	}

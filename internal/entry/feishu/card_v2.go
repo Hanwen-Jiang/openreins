@@ -22,10 +22,11 @@ type ApprovalButtons struct {
 	ToolName   string `json:"tool_name"`
 }
 
-// ChoiceButton configures an interactive Card 2.0 button with an arbitrary JSON value callback.
+// ChoiceButton configures an interactive Card 2.0 button with a callback value or external open_url behavior.
 type ChoiceButton struct {
 	Label string
 	Type  string // "primary" | "danger" | "default"
+	URL   string
 	Value map[string]any
 }
 
@@ -56,19 +57,29 @@ func BuildActionCardV2(title, subtitle, bodyMD, footer, color string, buttons []
 			if btnType == "" {
 				btnType = "default"
 			}
+			behavior := map[string]any{
+				"type":  "callback",
+				"value": btn.Value,
+			}
+			if u := strings.TrimSpace(btn.URL); u != "" {
+				behavior = map[string]any{
+					"type":        "open_url",
+					"default_url": u,
+					"pc_url":      "",
+					"ios_url":     "",
+					"android_url": "",
+				}
+			}
 			cols = append(cols, map[string]any{
 				"tag":    "column",
 				"width":  "weighted",
 				"weight": 1,
 				"elements": []map[string]any{{
-					"tag":   "button",
-					"type":  btnType,
-					"width": "fill",
-					"text":  map[string]any{"tag": "plain_text", "content": btn.Label},
-					"behaviors": []map[string]any{{
-						"type":  "callback",
-						"value": btn.Value,
-					}},
+					"tag":       "button",
+					"type":      btnType,
+					"width":     "fill",
+					"text":      map[string]any{"tag": "plain_text", "content": btn.Label},
+					"behaviors": []map[string]any{behavior},
 				}},
 			})
 		}

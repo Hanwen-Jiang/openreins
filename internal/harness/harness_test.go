@@ -629,3 +629,77 @@ func TestModelCatalogOrchestratorsAndDynamicEfforts(t *testing.T) {
 		}
 	}
 }
+
+func TestSystemMessageExtractionAndLiveModelParsing(t *testing.T) {
+	// 1. agentapi send-message SYSTEM_MESSAGE extraction vs internal Notice rejection
+	agentMsg := "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T00:57:46Z sender=system priority=MESSAGE_PRIORITY_HIGH content=写一份文档\n\n<OPENREINS_REMOTE_PROTOCOL>ignore</OPENREINS_REMOTE_PROTOCOL>\n<OPENREINS_FEISHU_DELIVERY>ignore</OPENREINS_FEISHU_DELIVERY>\n</SYSTEM_MESSAGE>"
+	if got := extractSystemMessageUserPrompt(agentMsg); got != "写一份文档" {
+		t.Fatalf("extractSystemMessageUserPrompt high-priority failed: got %q", got)
+	}
+	noticeMsg := "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T00:57:46Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[Notice] All your subagents and background tasks have been stopped\n</SYSTEM_MESSAGE>"
+	if got := extractSystemMessageUserPrompt(noticeMsg); got != "" {
+		t.Fatalf("expected [Notice] SYSTEM_MESSAGE rejected, got %q", got)
+	}
+
+	// 2. models.dev JSON parsing & Codex/OpenCode filtering (including gpt-6.2 & effort arrays)
+	sampleJSON := []byte(`{
+		"openai": {
+			"models": {
+				"gpt-6.2-astra": {
+					"id": "gpt-6.2-astra",
+					"name": "GPT-6.2 Astra",
+					"description": "Frontier coding",
+					"reasoning": true,
+					"tool_call": true,
+					"release_date": "2026-11-17",
+					"modalities": {"output": ["text"]},
+					"reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}]
+				},
+				"gpt-6.2-astra-healthcare": {
+					"id": "gpt-6.2-astra-healthcare",
+					"name": "Healthcare",
+					"reasoning": true,
+					"modalities": {"output": ["text"]}
+				},
+				"gpt-image-2": {
+					"id": "gpt-image-2",
+					"name": "Image",
+					"modalities": {"output": ["image"]}
+				}
+			}
+		},
+		"anthropic": {
+			"models": {
+				"claude-fable-5-2": {
+					"id": "claude-fable-5-2",
+					"name": "Claude Fable 5.2",
+					"reasoning": true,
+					"release_date": "2026-11-09",
+					"modalities": {"output": ["text"]},
+					"reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}]
+				}
+			}
+		}
+	}`)
+	reg := parseModelsDevJSON(sampleJSON)
+	if _, ok := reg["openai"]["gpt-6.2-astra"]; !ok {
+		t.Fatalf("expected gpt-6.2-astra in parsed models.dev registry")
+	}
+	if _, ok := reg["openai"]["gpt-6.2-astra-healthcare"]; ok {
+		t.Fatalf("expected specialty healthcare variant filtered out")
+	}
+	if _, ok := reg["openai"]["gpt-image-2"]; ok {
+		t.Fatalf("expected non-text image model filtered out")
+	}
+
+	codexOpts, _, _ := discoverCodexCatalog(t.Context(), nil, reg)
+	if len(codexOpts) == 0 || codexOpts[0].ID != "gpt-6.2-astra" {
+		t.Fatalf("expected gpt-6.2-astra prioritized first in Codex catalog, got %+v", codexOpts)
+	}
+
+	// 3. Custom/Day-0 model ID preserves effort strings in NormalizeCatalogEffort
+	customCat := HarnessCatalog{Harness: "codex", Models: codexOpts}
+	if got := NormalizeCatalogEffort(customCat, "gpt-6.9-experimental", "xhigh"); got != "xhigh" {
+		t.Fatalf("NormalizeCatalogEffort custom model = %q, want xhigh", got)
+	}
+}

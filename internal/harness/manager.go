@@ -87,6 +87,9 @@ func NewManager(host HostAccessor) *Manager {
 	} {
 		m.adapters[a.ID()] = a
 	}
+	if host != nil && host.Scopes() != nil {
+		go m.CatalogsWithRefresh(false)
+	}
 	return m
 }
 
@@ -112,9 +115,19 @@ func (m *Manager) HostInfo() protocol.HostInfo {
 	return m.host.HostInfo()
 }
 
+// Scopes returns the configured scope manager for host path translation.
+func (m *Manager) Scopes() *scope.Manager {
+	return m.host.Scopes()
+}
+
 // Catalogs returns discovered per-harness models, permissions, and CLI slash actions.
 func (m *Manager) Catalogs() []HarnessCatalog {
-	return BuildCatalogs(m.host.Scopes())
+	return m.CatalogsWithRefresh(false)
+}
+
+// CatalogsWithRefresh returns cached or freshly probed per-harness catalogs.
+func (m *Manager) CatalogsWithRefresh(refresh bool) []HarnessCatalog {
+	return BuildCatalogsCached(m.host.Scopes(), refresh)
 }
 
 // SubscribeRun attaches a live event listener for a specific runID, replays prior non-user events, and returns an unsubscribe closure.
@@ -763,7 +776,11 @@ func stageRunAttachments(runID, scopeName string, scopes *scope.Manager, atts []
 func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawMessage) (any, *protocol.RPCError, bool) {
 	switch method {
 	case "harness.catalog":
-		return map[string]any{"catalogs": BuildCatalogs(m.host.Scopes())}, nil, true
+		var p struct {
+			Refresh bool `json:"refresh"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return map[string]any{"catalogs": m.CatalogsWithRefresh(p.Refresh)}, nil, true
 
 	case "harness.sessions":
 		var p struct {

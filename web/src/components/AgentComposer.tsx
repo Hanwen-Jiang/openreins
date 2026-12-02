@@ -51,6 +51,7 @@ interface Props {
   onChangeHarness: (h: string) => void;
   onChangeScope: (s: string) => void;
   onChangeRoot: (r: string) => void;
+  onRefreshCatalogs?: () => Promise<void> | void;
   onSubmitRun: (payload: {
     prompt: string;
     model: string;
@@ -103,6 +104,7 @@ export const AgentComposer: React.FC<Props> = ({
   onChangeHarness,
   onChangeScope,
   onChangeRoot,
+  onRefreshCatalogs,
   onSubmitRun,
   onCancelRun,
 }) => {
@@ -614,6 +616,7 @@ export const AgentComposer: React.FC<Props> = ({
                   setEffort(nextEffort);
                 }}
                 onChangeEffort={(nextEffort) => setEffort(nextEffort)}
+                onRefreshModels={onRefreshCatalogs}
               />
             )}
 

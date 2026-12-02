@@ -4,6 +4,9 @@ import {
   Check,
   ChevronDown,
   Layers,
+  Plus,
+  RefreshCw,
+  Search,
   Sparkles,
   Zap,
 } from "lucide-react";
@@ -15,6 +18,7 @@ export interface HarnessModelPickerProps {
   effort: string;
   onChangeModel: (modelId: string, nextValidEffort: string) => void;
   onChangeEffort: (effort: string) => void;
+  onRefreshModels?: () => Promise<void> | void;
 }
 
 const EFFORT_META: Record<string, { short: string; label: string; desc: string }> = {
@@ -57,13 +61,32 @@ function flattenModelOptions(models: ModelOption[]): ModelOption[] {
   return out;
 }
 
+const CUSTOM_EFFORT_TIERS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+
+function buildCustomModelOption(modelId: string, preferredEffort?: string): ModelOption {
+  const cur = (preferredEffort || "").trim().toLowerCase();
+  return {
+    id: modelId,
+    label: modelId,
+    category: "Custom Model",
+    badge: "Custom",
+    description: "Custom model ID",
+    speed: 4,
+    quality: 5,
+    cost: 3,
+    efforts: CUSTOM_EFFORT_TIERS,
+    default_effort: CUSTOM_EFFORT_TIERS.includes(cur) ? cur : "high",
+  };
+}
+
 export function resolveValidEffort(
   models: ModelOption[],
   modelId: string,
   currentEffort?: string
 ): string {
   const flat = flattenModelOptions(models);
-  const opt = flat.find((m) => m.id === modelId) || flat[0];
+  const found = flat.find((m) => m.id === modelId);
+  const opt = found || (modelId.trim() ? buildCustomModelOption(modelId, currentEffort) : flat[0]);
   const efforts = opt?.efforts ?? [];
   if (efforts.length === 0) return "";
   const cur = (currentEffort || "").trim().toLowerCase();
@@ -148,8 +171,15 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
   effort,
   onChangeModel,
   onChangeEffort,
+  onRefreshModels,
 }) => {
-  const flatModels = useMemo(() => flattenModelOptions(models), [models]);
+  const flatModels = useMemo(() => {
+    const base = flattenModelOptions(models);
+    if (value && value.trim() && !base.some((m) => m.id === value)) {
+      return [buildCustomModelOption(value.trim(), effort), ...base];
+    }
+    return base;
+  }, [models, value, effort]);
   const selectedModel = useMemo(
     () => flatModels.find((m) => m.id === value) || flatModels[0],
     [flatModels, value]
@@ -162,10 +192,32 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
 
   const [openPanel, setOpenPanel] = useState<"model" | "effort" | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const trimmedQuery = query.trim();
+  const filteredModels = useMemo(() => {
+    if (!trimmedQuery) return flatModels;
+    const q = trimmedQuery.toLowerCase();
+    return flatModels.filter((m) => {
+      const hay = `${m.id} ${m.label} ${m.category || ""} ${m.thinking_model || ""} ${m.description || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [flatModels, trimmedQuery]);
+  const showCustomUseRow = Boolean(
+    trimmedQuery && !flatModels.some((m) => m.id.toLowerCase() === trimmedQuery.toLowerCase())
+  );
 
   useEffect(() => {
-    if (!openPanel) return;
+    if (!openPanel) {
+      setQuery("");
+      return;
+    }
+    if (openPanel === "model") {
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    }
     const onDown = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setOpenPanel(null);
@@ -257,8 +309,70 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           aria-label="Select model"
           onMouseLeave={() => setHoveredId(null)}
         >
+          <div className="hmp-search-bar">
+            <Search size={12} className="hmp-search-ico" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="hmp-search-input"
+              placeholder="Search models or type any model ID…"
+              aria-label="Search or enter custom model ID"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && trimmedQuery) {
+                  e.preventDefault();
+                  const exact = flatModels.find((m) => m.id.toLowerCase() === trimmedQuery.toLowerCase());
+                  const targetId = exact ? exact.id : trimmedQuery;
+                  onChangeModel(targetId, resolveValidEffort(models, targetId, effort));
+                  setOpenPanel(null);
+                }
+              }}
+            />
+            {onRefreshModels && (
+              <button
+                type="button"
+                className={`hmp-refresh-btn ${refreshing ? "spinning" : ""}`}
+                title="Refresh live models from host"
+                aria-label="Refresh live models"
+                onClick={async () => {
+                  if (refreshing) return;
+                  setRefreshing(true);
+                  try {
+                    await onRefreshModels();
+                  } finally {
+                    setRefreshing(false);
+                  }
+                }}
+              >
+                <RefreshCw size={12} />
+              </button>
+            )}
+          </div>
+
           <div className="hmp-list">
-            {flatModels.map((m) => {
+            {showCustomUseRow && (
+              <button
+                type="button"
+                role="option"
+                aria-selected={false}
+                className="hmp-row hmp-custom-row"
+                onClick={() => {
+                  onChangeModel(trimmedQuery, resolveValidEffort(models, trimmedQuery, effort));
+                  setOpenPanel(null);
+                }}
+              >
+                <div className="hmp-row-top">
+                  <div className="hmp-row-title-wrap">
+                    <Plus size={12} className="hmp-icon" />
+                    <span className="hmp-row-title">Use custom model &ldquo;{trimmedQuery}&rdquo;</span>
+                    <span className="hmp-badge">Custom</span>
+                  </div>
+                </div>
+              </button>
+            )}
+
+            {filteredModels.map((m) => {
               const cat = m.category || "";
               const showCatHeader = cat !== "" && cat !== lastCategory;
               if (cat !== "") lastCategory = cat;
@@ -502,6 +616,58 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
         .hmp-popover-models {
           width: 420px;
           max-width: calc(100vw - 24px);
+        }
+        .hmp-search-bar {
+          display: flex;
+          align-items: center;
+          gap: 7px;
+          padding: 8px 10px;
+          border-bottom: 1px solid var(--line);
+          background: var(--surface-2);
+        }
+        .hmp-search-ico {
+          color: var(--muted);
+          flex-shrink: 0;
+        }
+        .hmp-search-input {
+          flex: 1;
+          min-width: 0;
+          border: none;
+          background: transparent;
+          color: var(--text);
+          font-size: 12px;
+          padding: 2px 0;
+        }
+        .hmp-search-input::placeholder {
+          color: var(--muted);
+        }
+        .hmp-refresh-btn {
+          width: 24px;
+          height: 24px;
+          border-radius: 6px;
+          border: 1px solid var(--line);
+          background: var(--surface);
+          color: var(--text-2);
+          display: inline-grid;
+          place-items: center;
+          cursor: pointer;
+          flex-shrink: 0;
+          transition: background 120ms ease, color 120ms ease;
+        }
+        .hmp-refresh-btn:hover {
+          background: var(--surface-hover);
+          color: var(--text);
+        }
+        .hmp-refresh-btn.spinning svg {
+          animation: hmp-spin 0.8s linear infinite;
+        }
+        @keyframes hmp-spin {
+          to { transform: rotate(360deg); }
+        }
+        .hmp-custom-row {
+          border-color: var(--line);
+          background: var(--surface-2);
+          margin-bottom: 4px;
         }
         .hmp-popover-effort {
           min-width: 268px;

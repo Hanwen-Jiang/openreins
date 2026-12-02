@@ -784,6 +784,7 @@ export const App: React.FC = () => {
                 <AgentFleetView
                   probes={controller.probes}
                   catalogs={controller.catalogs}
+                  quotas={controller.quotas}
                   runs={controller.runs}
                   sessions={controller.sessions}
                   activeHarness={controller.harness}

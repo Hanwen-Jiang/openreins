@@ -23,6 +23,7 @@ import type { HostRPCClient } from "../lib/rpc";
 import type {
   HarnessCatalog,
   HarnessProbe,
+  HarnessQuota,
   ModelOption,
   PermissionOption,
   PromptAttachment,
@@ -32,6 +33,7 @@ import type {
   WorkspaceRoot,
 } from "../types";
 import { HarnessModelPicker, resolveValidEffort } from "./HarnessModelPicker";
+import { QuotaPill } from "./QuotaPill";
 import { FloatingPopover } from "./FloatingPopover";
 import { Badge } from "./ui/badge-clean";
 import { Tooltip } from "./ui/tooltip-clean";
@@ -54,6 +56,8 @@ interface Props {
   onChangeScope: (s: string) => void;
   onChangeRoot: (r: string) => void;
   onRefreshCatalogs?: () => Promise<void> | void;
+  quotas?: Record<string, HarnessQuota>;
+  onRefreshQuotas?: () => Promise<void> | void;
   onSubmitRun: (payload: {
     prompt: string;
     model: string;
@@ -108,6 +112,8 @@ export const AgentComposer: React.FC<Props> = ({
   onChangeScope,
   onChangeRoot,
   onRefreshCatalogs,
+  quotas,
+  onRefreshQuotas,
   onSubmitRun,
   onCancelRun,
 }) => {
@@ -675,6 +681,22 @@ export const AgentComposer: React.FC<Props> = ({
                 }}
                 onChangeEffort={(nextEffort) => setEffort(nextEffort)}
                 onRefreshModels={onRefreshCatalogs}
+              />
+            )}
+
+            {/* Live Harness Quota / Throughput Pill */}
+            {quotas && (
+              <QuotaPill
+                harness={harness}
+                quotas={quotas}
+                preferPopoverSide={popoverSide}
+                onOpenChange={(isOpen) => {
+                  if (isOpen) {
+                    setOpenMenu(null);
+                    setCtxFlyout(null);
+                  }
+                }}
+                onRefresh={onRefreshQuotas}
               />
             )}
 

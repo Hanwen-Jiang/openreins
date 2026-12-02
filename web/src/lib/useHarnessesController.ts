@@ -5,6 +5,7 @@ import type {
   ActiveRun,
   HarnessCatalog,
   HarnessProbe,
+  HarnessQuota,
   HostInfo,
   LiveHarnessEvent,
   PromptAttachment,
@@ -15,6 +16,7 @@ import type {
 export interface HarnessesController {
   probes: HarnessProbe[];
   catalogs: HarnessCatalog[];
+  quotas: Record<string, HarnessQuota>;
   sessions: SessionSummary[];
   runs: Record<string, ActiveRun>;
   sessionsLoading: boolean;
@@ -36,6 +38,7 @@ export interface HarnessesController {
   changeHarness: (h: string) => void;
   loadAll: (forceProbeRefresh?: boolean) => void;
   refreshCatalogs: () => Promise<void>;
+  refreshQuotas: (force?: boolean) => Promise<void>;
   openSession: (s: SessionSummary) => Promise<void>;
   openRun: (runId: string) => void;
   startNewThread: (presetHarness?: string, presetRootId?: string, presetScope?: string) => void;
@@ -73,6 +76,7 @@ export function useHarnessesController(
 ): HarnessesController {
   const [probes, setProbes] = useState<HarnessProbe[]>([]);
   const [catalogs, setCatalogs] = useState<HarnessCatalog[]>([]);
+  const [quotas, setQuotas] = useState<Record<string, HarnessQuota>>({});
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [runs, setRuns] = useState<Record<string, ActiveRun>>({});
 
@@ -103,6 +107,27 @@ export function useHarnessesController(
     }
   }, [hostInfo]);
 
+  const applyQuotaList = (items?: HarnessQuota[]) => {
+    if (!items || items.length === 0) return;
+    const map: Record<string, HarnessQuota> = {};
+    for (const q of items) map[q.harness] = q;
+    setQuotas(map);
+  };
+
+  const refreshQuotas = async (force = false, overrideHarness?: string, overrideSessionId?: string) => {
+    if (!rpc) return;
+    try {
+      const qRes = await rpc.call<{ quotas: HarnessQuota[] }>("harness.quota", {
+        harness: overrideHarness ?? harness,
+        session_id: overrideSessionId ?? (selectedSession?.id || ""),
+        refresh: force,
+      });
+      applyQuotaList(qRes?.quotas);
+    } catch {
+      // ignore transient quota probe failure
+    }
+  };
+
   const loadAll = (forceProbeRefresh = false) => {
     if (!rpc) return;
     setSessionsLoading(true);
@@ -117,6 +142,11 @@ export function useHarnessesController(
     rpc
       .call<{ catalogs: HarnessCatalog[] }>("harness.catalog", { refresh: forceProbeRefresh })
       .then((cRes) => setCatalogs(cRes.catalogs || []))
+      .catch(() => {});
+
+    rpc
+      .call<{ quotas: HarnessQuota[] }>("harness.quota", { refresh: forceProbeRefresh })
+      .then((qRes) => applyQuotaList(qRes.quotas))
       .catch(() => {});
 
     rpc
@@ -141,6 +171,11 @@ export function useHarnessesController(
     setTranscript([]);
     setRuns({});
     loadAll(false);
+    if (!rpc) return;
+    const timer = window.setInterval(() => {
+      void refreshQuotas(false);
+    }, 60_000);
+    return () => window.clearInterval(timer);
   }, [rpc]);
 
   useEffect(() => {
@@ -148,6 +183,9 @@ export function useHarnessesController(
     return rpc.onNotification((n) => {
       if (n.method === "harness.event") {
         const ev = n.params as LiveHarnessEvent;
+        if (ev.status === "completed") {
+          void refreshQuotas(true, ev.harness, ev.session_id);
+        }
         const curSelId = selectedRunIdRef.current;
         const curSelRun = curSelId ? runsRef.current[curSelId] : undefined;
         setRuns((prev) => {
@@ -230,6 +268,7 @@ export function useHarnessesController(
         session_id: s.id,
       });
       setTranscript(res.events || []);
+      void refreshQuotas(false, s.harness, s.id);
     } catch (ex: any) {
       setTranscript([]);
       setErr(ex.message || "Failed to load transcript");
@@ -415,6 +454,7 @@ export function useHarnessesController(
   return {
     probes,
     catalogs,
+    quotas,
     sessions,
     runs,
     sessionsLoading,
@@ -436,6 +476,7 @@ export function useHarnessesController(
     changeHarness,
     loadAll,
     refreshCatalogs,
+    refreshQuotas,
     openSession,
     openRun,
     startNewThread,

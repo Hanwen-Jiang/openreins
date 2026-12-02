@@ -36,6 +36,13 @@ type reviewRecord struct {
 	ReviewText      string
 }
 
+type activeFeishuWatch struct {
+	id         string
+	replyMID   string
+	cancel     context.CancelFunc
+	superseded bool
+}
+
 // HostEntryController manages host-side entry dispatch, HITL Feishu callbacks, and opt-in Feishu WS loops.
 type HostEntryController struct {
 	harnessMgr *harness.Manager
@@ -52,16 +59,20 @@ type HostEntryController struct {
 
 	revMu   sync.Mutex
 	reviews map[string]reviewRecord
+
+	watchMu        sync.Mutex
+	activeWatchers map[string]*activeFeishuWatch
 }
 
 func NewHostEntryController(hm *harness.Manager, sessionStorePath string) *HostEntryController {
 	return &HostEntryController{
-		harnessMgr:    hm,
-		sessions:      feishu.NewSessionStore(sessionStorePath),
-		wsLoops:       make(map[string]context.CancelFunc),
-		seenIDs:       make(map[string]time.Time),
-		chatQuestions: make(map[string]pendingChatQuestion),
-		reviews:       make(map[string]reviewRecord),
+		harnessMgr:     hm,
+		sessions:       feishu.NewSessionStore(sessionStorePath),
+		wsLoops:        make(map[string]context.CancelFunc),
+		seenIDs:        make(map[string]time.Time),
+		chatQuestions:  make(map[string]pendingChatQuestion),
+		reviews:        make(map[string]reviewRecord),
+		activeWatchers: make(map[string]*activeFeishuWatch),
 	}
 }
 
@@ -413,6 +424,24 @@ func (c *HostEntryController) handleFeishuWSPayload(
 				"card":  map[string]any{"type": "raw", "data": card},
 			})
 
+		case "reins_refresh_quota":
+			targetH, _ := val["harness"].(string)
+			prefs := c.sessions.GetPrefs(chatID)
+			if targetH == "" {
+				targetH = firstString(prefs.Harness, defaultHarness)
+			}
+			sessID := prefs.PinnedSessionID
+			if sessID == "" {
+				if last, ok := c.sessions.LastSession(chatID); ok {
+					sessID = last.SessionID
+				}
+			}
+			card := c.buildQuotaCard(ctx, chatID, targetH, sessID, true)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "success", "content": "已实时刷新各 Harness 剩余额度"},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
+
 		case "reins_open_project_group":
 			projKey, _ := val["project_key"].(string)
 			userOpenID := firstString(senderOpenID, c.sessions.GetLastUserOpenID())
@@ -606,6 +635,60 @@ func (c *HostEntryController) handleFeishuWSPayload(
 			go c.exportSessionToFeishuAsync(client, chatID, "", hName, scName, sid, rID, "")
 			return json.Marshal(map[string]any{
 				"toast": map[string]any{"type": "info", "content": "正在生成飞书云文档并发送至群组…"},
+			})
+
+		case "reins_sync_session":
+			hName, _ := val["harness"].(string)
+			scName, _ := val["scope"].(string)
+			sid, _ := val["session_id"].(string)
+			rID, _ := val["root_id"].(string)
+			card, toastMsg := c.buildSyncedSessionCard(ctx, chatID, hName, scName, sid, rID)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": toastMsg},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
+
+		case "reins_resume_session":
+			hName, _ := val["harness"].(string)
+			scName, _ := val["scope"].(string)
+			sid, _ := val["session_id"].(string)
+			rID, _ := val["root_id"].(string)
+			go c.resumeSessionAsync(client, chatID, hName, scName, sid, rID, livingDoc)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": "正在续接会话继续执行…"},
+			})
+
+		case "reins_stop_session":
+			rid, _ := val["run_id"].(string)
+			sid, _ := val["session_id"].(string)
+			cancelled := false
+			if rid != "" {
+				cancelled = c.harnessMgr.CancelRun(rid)
+			}
+			if sid != "" {
+				for _, ar := range c.harnessMgr.ActiveRuns() {
+					if ar.SessionID == sid && (ar.Status == "running" || ar.Status == "waiting_approval") {
+						if c.harnessMgr.CancelRun(ar.RunID) {
+							cancelled = true
+						}
+					}
+				}
+			}
+			msgText := "已尝试停止该运行（若在 IDE 内执行已停止则当前已空闲）。"
+			if cancelled {
+				msgText = "已发送取消指令终止当前运行。"
+			}
+			card := feishu.BuildCardV2(
+				"Stopped · "+firstString(rid, truncateID(sid)),
+				"Session #"+truncateID(sid),
+				msgText,
+				"OpenReins Remote Console",
+				"neutral",
+				nil,
+			)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": "已发送终止信号"},
+				"card":  map[string]any{"type": "raw", "data": card},
 			})
 		}
 
@@ -862,6 +945,21 @@ func (c *HostEntryController) processFeishuMessage(
 		replyAndLog(card)
 		return
 
+	case "quota":
+		targetH := effHarness
+		if plan.Harness != "" {
+			targetH = plan.Harness
+		}
+		sessID := prefs.PinnedSessionID
+		if sessID == "" {
+			if last, ok := c.sessions.LastSession(msg.ChatID); ok {
+				sessID = last.SessionID
+			}
+		}
+		card := c.buildQuotaCard(ctx, msg.ChatID, targetH, sessID, plan.RefreshModels)
+		replyAndLog(card)
+		return
+
 	case "model":
 		chosen := strings.TrimSpace(plan.Model)
 		if plan.TargetIndex > 0 {
@@ -1000,6 +1098,25 @@ func (c *HostEntryController) processFeishuMessage(
 			nil,
 		))
 		go c.exportSessionToFeishuAsync(client, msg.ChatID, replyMID, srcH, srcSc, srcSID, srcRoot, plan.Instruction)
+		return
+
+	case "sync_session":
+		srcH, srcSc, srcSID, srcRoot := effHarness, defaultScope, "", effRoot
+		if quotedPtr != nil && quotedPtr.SessionID != "" {
+			srcH = firstString(quotedPtr.Harness, srcH)
+			srcSc = firstString(quotedPtr.Scope, srcSc)
+			srcSID = quotedPtr.SessionID
+			srcRoot = firstString(quotedPtr.RootID, srcRoot)
+		} else if prefs.PinnedSessionID != "" {
+			srcSID = prefs.PinnedSessionID
+		} else if last, ok := c.sessions.LastSession(msg.ChatID); ok && last.SessionID != "" {
+			srcH = firstString(last.Harness, srcH)
+			srcSc = firstString(last.Scope, srcSc)
+			srcSID = last.SessionID
+			srcRoot = firstString(last.RootID, srcRoot)
+		}
+		card, _ := c.buildSyncedSessionCard(ctx, msg.ChatID, srcH, srcSc, srcSID, srcRoot)
+		replyAndLog(card)
 		return
 
 	case "sessions":
@@ -1200,14 +1317,86 @@ func (c *HostEntryController) processFeishuMessage(
 	}
 }
 
+func watcherKey(chatID, harnessName, sessionID string) string {
+	if strings.TrimSpace(chatID) == "" || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	return strings.TrimSpace(chatID) + ":" + strings.TrimSpace(harnessName) + ":" + strings.TrimSpace(sessionID)
+}
+
+func (c *HostEntryController) registerActiveWatch(key string, w *activeFeishuWatch, client *feishu.Client, harnessName, sessionID string) {
+	if key == "" || w == nil {
+		return
+	}
+	c.watchMu.Lock()
+	prev := c.activeWatchers[key]
+	if prev != nil && prev != w {
+		prev.superseded = true
+	}
+	c.activeWatchers[key] = w
+	c.watchMu.Unlock()
+
+	if prev != nil && prev != w {
+		if prev.cancel != nil {
+			prev.cancel()
+		}
+		if prev.replyMID != "" && prev.replyMID != w.replyMID && client != nil {
+			mergedCard := feishu.BuildCardV2(
+				"Merged · "+harnessName,
+				"Session #"+truncateID(sessionID),
+				"_本条消息/图片已自动并入同一会话的后续提问，请查看下方最新卡片获取完整回复。_",
+				"OpenReins Stream Coalescer",
+				"blue",
+				nil,
+			)
+			_ = client.PatchCard(context.Background(), prev.replyMID, mergedCard)
+		}
+	}
+}
+
+func (c *HostEntryController) unregisterActiveWatch(key string, w *activeFeishuWatch) {
+	if key == "" || w == nil {
+		return
+	}
+	c.watchMu.Lock()
+	if cur, ok := c.activeWatchers[key]; ok && cur == w {
+		delete(c.activeWatchers, key)
+	}
+	c.watchMu.Unlock()
+}
+
+func (c *HostEntryController) isWatchSuperseded(w *activeFeishuWatch) bool {
+	if w == nil {
+		return false
+	}
+	c.watchMu.Lock()
+	defer c.watchMu.Unlock()
+	return w.superseded
+}
+
 func (c *HostEntryController) watchRunToFeishu(
 	client *feishu.Client,
 	binding feishu.SessionBinding,
 	chatID, replyMID, threadID, rootID, livingDoc, promptText string,
 	run *harness.ActiveRun,
 ) {
-	wctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	wctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	myWatch := &activeFeishuWatch{
+		id:       run.RunID,
+		replyMID: replyMID,
+		cancel:   cancel,
+	}
+	curWatchKey := watcherKey(chatID, binding.Harness, binding.SessionID)
+	if curWatchKey != "" {
+		c.registerActiveWatch(curWatchKey, myWatch, client, binding.Harness, binding.SessionID)
+	}
+	defer func() {
+		if curWatchKey != "" {
+			c.unregisterActiveWatch(curWatchKey, myWatch)
+		}
+	}()
 
 	ch := make(chan harness.LiveEvent, 256)
 	unsub := c.harnessMgr.SubscribeRun(run.RunID, func(ev harness.LiveEvent) {
@@ -1221,12 +1410,15 @@ func (c *HostEntryController) watchRunToFeishu(
 	var textBuf strings.Builder
 	var errMsgs []string
 	toolCount := 0
+	lastToolName := ""
 	seenTools := make(map[string]bool)
 	seenApproval := make(map[string]bool)
 	seenTextIdx := make(map[int]bool)
 	lastStatus := run.Status
 	linkedRunID := run.LinkedRunID
 	lastPatch := time.Time{}
+	lastActivity := time.Now()
+	dirty := false
 
 	buildProgressCard := func(title, color, bodyMD string, btns []feishu.ChoiceButton) map[string]any {
 		sub := fmt.Sprintf("Run %s · Session #%s", run.RunID, truncateID(binding.SessionID))
@@ -1240,27 +1432,77 @@ func (c *HostEntryController) watchRunToFeishu(
 		return feishu.BuildCardV2(title, sub, bodyMD, footer, color, nil)
 	}
 
+	buildRecoveryButtons := func() []feishu.ChoiceButton {
+		return []feishu.ChoiceButton{
+			{
+				Label: "同步最新结果 · Sync",
+				Type:  "primary",
+				Value: map[string]any{
+					"action":     "reins_sync_session",
+					"chat_id":    chatID,
+					"harness":    binding.Harness,
+					"scope":      binding.Scope,
+					"session_id": binding.SessionID,
+					"root_id":    binding.RootID,
+				},
+			},
+			{
+				Label: "继续执行 · Resume",
+				Type:  "default",
+				Value: map[string]any{
+					"action":     "reins_resume_session",
+					"chat_id":    chatID,
+					"harness":    binding.Harness,
+					"scope":      binding.Scope,
+					"session_id": binding.SessionID,
+					"root_id":    binding.RootID,
+				},
+			},
+			{
+				Label: "终止运行 · Stop",
+				Type:  "danger",
+				Value: map[string]any{
+					"action":     "reins_stop_session",
+					"chat_id":    chatID,
+					"run_id":     run.RunID,
+					"session_id": binding.SessionID,
+				},
+			},
+		}
+	}
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-wctx.Done():
+			if c.isWatchSuperseded(myWatch) {
+				return
+			}
 			if replyMID != "" {
 				body := strings.TrimSpace(textBuf.String())
 				if body == "" {
-					body = "_Run timed out while waiting for completion._"
+					body = "_Stream watcher interrupted while waiting for completion. Click **Sync** below to pull the latest session result._"
 				} else {
-					body += "\n\n_(Stream watcher timed out after 20m)_"
+					body += "\n\n_(Stream watcher interrupted — click **Sync** to check latest output)_"
 				}
-				_ = client.PatchCard(context.Background(), replyMID, buildProgressCard("Timed Out · "+binding.Harness, "orange", body, nil))
+				_ = client.PatchCard(context.Background(), replyMID, buildProgressCard("Stalled / Interrupted · "+binding.Harness, "orange", body, buildRecoveryButtons()))
 			}
 			return
 
 		case ev := <-ch:
+			lastActivity = time.Now()
 			if ev.SessionID != "" && ev.SessionID != binding.SessionID {
+				if curWatchKey != "" {
+					c.unregisterActiveWatch(curWatchKey, myWatch)
+				}
 				binding.SessionID = ev.SessionID
 				c.sessions.Bind(binding, []string{replyMID}, threadID, rootID, chatID)
+				curWatchKey = watcherKey(chatID, binding.Harness, binding.SessionID)
+				if curWatchKey != "" {
+					c.registerActiveWatch(curWatchKey, myWatch, client, binding.Harness, binding.SessionID)
+				}
 			}
 			if ev.LinkedRunID != "" {
 				linkedRunID = ev.LinkedRunID
@@ -1279,6 +1521,7 @@ func (c *HostEntryController) watchRunToFeishu(
 							textBuf.WriteString("\n\n")
 						}
 						textBuf.WriteString(part)
+						dirty = true
 					}
 				}
 			case "tool_call":
@@ -1287,11 +1530,14 @@ func (c *HostEntryController) watchRunToFeishu(
 					if !seenTools[key] {
 						seenTools[key] = true
 						toolCount++
+						lastToolName = ev.Event.ToolName
+						dirty = true
 					}
 				}
 			case "error":
 				if msg := strings.TrimSpace(ev.Event.Content); msg != "" {
 					errMsgs = append(errMsgs, msg)
+					dirty = true
 				}
 			case "approval_request":
 				aid := ev.Event.ApprovalID
@@ -1514,13 +1760,235 @@ func (c *HostEntryController) watchRunToFeishu(
 			}
 
 		case <-ticker.C:
-			if replyMID != "" && textBuf.Len() > 0 && time.Since(lastPatch) >= 2*time.Second {
-				chunks := feishu.ChunkMarkdownSafe(textBuf.String(), 3200)
-				_ = client.PatchCard(wctx, replyMID, buildProgressCard("Streaming · "+binding.Harness, "blue", chunks[0], nil))
+			if c.isWatchSuperseded(myWatch) {
+				return
+			}
+			idleLimit := 15 * time.Minute
+			if lastStatus == "waiting_approval" {
+				idleLimit = 2 * time.Hour
+			}
+			if time.Since(lastActivity) > idleLimit {
+				if replyMID != "" {
+					body := strings.TrimSpace(textBuf.String())
+					if body == "" {
+						body = fmt.Sprintf("_超过 %s 无新事件响应（已统计工具调用 %d 次）。请点击下方按钮同步最新状态、续接或终止。_", idleLimit, toolCount)
+					} else {
+						body += fmt.Sprintf("\n\n_(已超过 %s 无新响应 — 可点击下方按钮同步最新状态、续接或终止)_", idleLimit)
+					}
+					_ = client.PatchCard(context.Background(), replyMID, buildProgressCard("Stalled · "+binding.Harness, "orange", body, buildRecoveryButtons()))
+				}
+				return
+			}
+			if dirty && replyMID != "" && time.Since(lastPatch) >= 3*time.Second {
+				dirty = false
 				lastPatch = time.Now()
+				if textBuf.Len() > 0 {
+					chunks := feishu.ChunkMarkdownSafe(textBuf.String(), 3200)
+					_ = client.PatchCard(wctx, replyMID, buildProgressCard("Streaming · "+binding.Harness, "blue", chunks[0], nil))
+				} else if toolCount > 0 {
+					statusBody := fmt.Sprintf("_⚙️ 正在执行中 · 已调用 **%d** 个工具（最新：`%s`）…_", toolCount, firstString(lastToolName, "tool"))
+					_ = client.PatchCard(wctx, replyMID, buildProgressCard("Running · "+binding.Harness, "blue", statusBody, nil))
+				}
 			}
 		}
 	}
+}
+
+func (c *HostEntryController) buildSyncedSessionCard(ctx context.Context, chatID, harnessName, scopeName, sessionID, rootID string) (map[string]any, string) {
+	if strings.TrimSpace(sessionID) == "" {
+		if last, ok := c.sessions.LastSession(chatID); ok {
+			harnessName = firstString(harnessName, last.Harness)
+			scopeName = firstString(scopeName, last.Scope)
+			sessionID = last.SessionID
+			rootID = firstString(rootID, last.RootID)
+		}
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return feishu.BuildCardV2("未找到会话", "Sync Session", "当前会话没有绑定的历史 Session ID，请先发送一条任务或引用回复某张卡片。", "OpenReins Sync", "orange", nil), "未找到可同步的会话"
+	}
+
+	evs, err := c.harnessMgr.GetTranscript(ctx, harnessName, scopeName, sessionID)
+	if err != nil {
+		return feishu.BuildCardV2("同步失败 · "+harnessName, "#"+truncateID(sessionID), err.Error(), "OpenReins Sync", "red", nil), "同步会话失败"
+	}
+
+	// Collect events after the last user prompt (falling back to the turn containing the latest assistant_text)
+	lastUserIdx := -1
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Kind == "user" {
+			lastUserIdx = i
+			break
+		}
+	}
+	collectFrom := lastUserIdx + 1
+	collectTurn := func(start int) ([]string, int) {
+		var texts []string
+		tools := 0
+		seenT := make(map[string]bool)
+		for i := start; i < len(evs); i++ {
+			switch evs[i].Kind {
+			case "assistant_text":
+				if s := strings.TrimSpace(evs[i].Content); s != "" {
+					texts = append(texts, s)
+				}
+			case "tool_call":
+				if evs[i].ToolName != "tool_output" && evs[i].ToolName != "tool_result" {
+					k := firstString(evs[i].ToolID, fmt.Sprintf("idx_%d_%s", evs[i].Index, evs[i].ToolName))
+					if !seenT[k] {
+						seenT[k] = true
+						tools++
+					}
+				}
+			}
+		}
+		return texts, tools
+	}
+
+	texts, toolCnt := collectTurn(collectFrom)
+	if len(texts) == 0 && lastUserIdx > 0 {
+		prevUser := -1
+		for i := lastUserIdx - 1; i >= 0; i-- {
+			if evs[i].Kind == "user" {
+				prevUser = i
+				break
+			}
+		}
+		if prevTexts, prevTools := collectTurn(prevUser + 1); len(prevTexts) > 0 {
+			texts = prevTexts
+			if prevTools > toolCnt {
+				toolCnt = prevTools
+			}
+		}
+	}
+
+	isStillRunning := false
+	if sessions, lerr := c.harnessMgr.ListSessions(ctx, harnessName, 40); lerr == nil {
+		lowSID := strings.ToLower(sessionID)
+		for _, s := range sessions {
+			if strings.EqualFold(s.ID, sessionID) || strings.HasPrefix(strings.ToLower(s.ID), lowSID) {
+				if s.Status == "running" {
+					isStillRunning = true
+				}
+				break
+			}
+		}
+	}
+	if !isStillRunning {
+		for _, ar := range c.harnessMgr.ActiveRuns() {
+			if ar.SessionID == sessionID && (ar.Status == "running" || ar.Status == "waiting_approval") {
+				isStillRunning = true
+				break
+			}
+		}
+	}
+
+	title := "Synced Result · " + harnessName
+	color := "green"
+	toast := "已同步最新会话结果"
+	if isStillRunning {
+		title = "Still Running · " + harnessName
+		color = "blue"
+		toast = "该会话仍在运行中"
+	} else if len(texts) == 0 {
+		title = "Synced Status · " + harnessName
+		color = "orange"
+	}
+
+	body := strings.Join(texts, "\n\n")
+	if body == "" {
+		if isStillRunning {
+			body = fmt.Sprintf("_会话仍在后台运行中（本轮已调用 **%d** 个工具），暂未输出最终正文；请稍后再点 **Sync** 或直接追问。_", toolCnt)
+		} else {
+			body = fmt.Sprintf("_本轮已调用 **%d** 个工具，未检测到最终正文输出；可点击 **Resume** 让 Agent 汇总结果。_", toolCnt)
+		}
+	}
+	chunks := feishu.ChunkMarkdownSafe(body, 3200)
+	revH := harness.DefaultReviewerFor(harnessName)
+	btns := []feishu.ChoiceButton{
+		{
+			Label: fmt.Sprintf("让 %s Review 改动", revH),
+			Type:  "default",
+			Value: map[string]any{
+				"action":            "reins_trigger_review",
+				"chat_id":           chatID,
+				"source_harness":    harnessName,
+				"source_session_id": sessionID,
+				"source_scope":      scopeName,
+				"root_id":           rootID,
+				"reviewer_harness":  revH,
+			},
+		},
+		{
+			Label: "生成飞书云文档",
+			Type:  "default",
+			Value: map[string]any{
+				"action":     "reins_export_feishu_doc",
+				"chat_id":    chatID,
+				"harness":    harnessName,
+				"scope":      scopeName,
+				"session_id": sessionID,
+				"root_id":    rootID,
+			},
+		},
+		{
+			Label: "刷新 · Sync",
+			Type:  "primary",
+			Value: map[string]any{
+				"action":     "reins_sync_session",
+				"chat_id":    chatID,
+				"harness":    harnessName,
+				"scope":      scopeName,
+				"session_id": sessionID,
+				"root_id":    rootID,
+			},
+		},
+	}
+	sub := fmt.Sprintf("Session #%s · Tools %d", truncateID(sessionID), toolCnt)
+	footer := fmt.Sprintf("OpenReins Sync · %s · Tools %d · Reply to continue", harnessName, toolCnt)
+	return feishu.BuildActionCardV2(title, sub, chunks[0], footer, color, btns), toast
+}
+
+func (c *HostEntryController) resumeSessionAsync(
+	client *feishu.Client,
+	chatID, harnessName, scopeName, sessionID, rootID, livingDoc string,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	prefs := c.sessions.GetPrefs(chatID)
+	effH := firstString(harnessName, prefs.Harness, "antigravity")
+	effRoot := firstString(rootID, prefs.RootID)
+	prompt := "请继续完成刚才未完成的任务，并给出完整清晰的最终结果汇总。"
+	run, err := c.harnessMgr.StartRun(ctx, harness.RunRequest{
+		Harness:        effH,
+		Scope:          scopeName,
+		RootID:         effRoot,
+		SubPath:        prefs.SubPath,
+		SessionID:      sessionID,
+		Prompt:         prompt,
+		Model:          prefs.Model,
+		Effort:         prefs.Effort,
+		PermissionMode: prefs.PermissionMode,
+	})
+	if err != nil {
+		if chatID != "" {
+			_, _ = client.ReplyCard(ctx, "", chatID, feishu.BuildCardV2("Resume Failed", effH, err.Error(), "", "red", nil))
+		}
+		return
+	}
+	ack := feishu.BuildCardV2(
+		"Resuming · "+effH,
+		fmt.Sprintf("Run %s · Session #%s", run.RunID, truncateID(run.SessionID)),
+		"**Prompt**: "+prompt+"\n\n_已续接该会话继续执行，稍后自动推送结果…_",
+		"OpenReins · Reply to continue",
+		"blue",
+		nil,
+	)
+	mid, _ := client.ReplyCard(ctx, "", chatID, ack)
+	binding := feishu.SessionBinding{Harness: effH, Scope: run.Scope, SessionID: run.SessionID, RootID: effRoot, Model: prefs.Model}
+	if mid != "" {
+		c.sessions.Bind(binding, []string{mid}, "", "", chatID)
+	}
+	go c.watchRunToFeishu(client, binding, chatID, mid, "", "", livingDoc, prompt, run)
 }
 
 func (c *HostEntryController) findCatalogWithRefresh(harnessID string, refresh bool) (harness.HarnessCatalog, bool) {
@@ -1557,14 +2025,19 @@ func (c *HostEntryController) buildHelpCard(chatID, activeHarness, activeRoot, a
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("**Active**: Harness `%s` · Project %s · Model `%s` · Mode `%s`\n\n", activeHarness, projDesc, modelDesc, modeDesc))
-	sb.WriteString("**Remote Control Commands**\n")
+	sb.WriteString(fmt.Sprintf("**Active**: Harness `%s` · Project %s · Model `%s` · Mode `%s`\n", activeHarness, projDesc, modelDesc, modeDesc))
+	if qSummary := c.activeQuotaInline(context.Background(), activeHarness, ""); qSummary != "" {
+		sb.WriteString(fmt.Sprintf("**Quota**: %s\n", qSummary))
+	}
+	sb.WriteString("\n**Remote Control Commands**\n")
 	sb.WriteString("- `help` / `帮助` / `/reins help` — Show this command card\n")
 	sb.WriteString("- `项目` / `projects` / `/reins projects` — Discover projects & auto-create dedicated Feishu group chats\n")
 	sb.WriteString("- `建群 <项目名|#N>` / `一键建群` — Auto-create project group chat & invite you\n")
 	sb.WriteString("- `hosts` / `roots` / `/reins cd <root_id>` — Host GPU/RAM status & workspace roots\n")
 	sb.WriteString("- `/reins use <harness>` or `@codex` / `@claude` / `@ag` — Switch active harness (or `@codex <task>` for one-off run)\n")
 	sb.WriteString("- `models` / `模型` / `刷新模型` / `/reins models` — Interactive Model Picker card\n")
+	sb.WriteString("- `额度` / `/quota` / `刷新额度` — Remaining 5h / weekly quota, API balance, context & tok/s\n")
+	sb.WriteString("- `同步` / `/sync` — Pull latest completed output or live status from active session\n")
 	sb.WriteString("- `/model <id|#N> [effort]` — Set model & effort (`low`/`medium`/`high`/`xhigh`/`reset`)\n")
 	sb.WriteString("- `/mode [perm]` — List or set permission mode (`plan`/`default`/`hitl`/`auto`/`turbo`)\n")
 	sb.WriteString("- `sessions` / `/reins sessions` — Recent numbered sessions (`#1 <task>`, click Pin, or quote-reply card)\n")
@@ -1624,6 +2097,9 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 	sb.WriteString(fmt.Sprintf("**Harness**: `%s` · **Current**: `%s`", targetHarness, cur))
 	if activeEffort != "" {
 		sb.WriteString(fmt.Sprintf(" (`%s`)", activeEffort))
+	}
+	if qSummary := c.activeQuotaInline(context.Background(), targetHarness, ""); qSummary != "" {
+		sb.WriteString(fmt.Sprintf("\n**Quota**: %s", qSummary))
 	}
 	sb.WriteString("\n\n")
 
@@ -1714,6 +2190,192 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 		},
 	})
 	return feishu.BuildActionCardV2("Model Picker · "+targetHarness, "Click a button or send `/model #N`", sb.String(), "OpenReins Remote Console", "blue", buttons), ids
+}
+
+func formatCompactTokensGo(n int64) string {
+	if n <= 0 {
+		return "0"
+	}
+	if n >= 1_000_000 {
+		return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/1_000_000), ".0") + "M"
+	}
+	if n >= 1_000 {
+		return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/1_000), ".0") + "k"
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func formatResetETAGo(resetsAt int64) string {
+	if resetsAt <= 0 {
+		return ""
+	}
+	diff := resetsAt - time.Now().Unix()
+	if diff <= 0 {
+		return "Reset ready"
+	}
+	mins := (diff + 59) / 60
+	if mins < 60 {
+		return fmt.Sprintf("%dm后重置", mins)
+	}
+	hrs := mins / 60
+	remM := mins % 60
+	if hrs < 24 {
+		if remM > 0 {
+			return fmt.Sprintf("%dh%dm后重置", hrs, remM)
+		}
+		return fmt.Sprintf("%dh后重置", hrs)
+	}
+	days := hrs / 24
+	remH := hrs % 24
+	if remH > 0 {
+		return fmt.Sprintf("%dd%dh后重置", days, remH)
+	}
+	return fmt.Sprintf("%dd后重置", days)
+}
+
+func formatQuotaInline(q harness.HarnessQuota) string {
+	var parts []string
+	if q.PrimaryWindow != nil && q.PrimaryWindow.RemainingPercent != nil {
+		parts = append(parts, fmt.Sprintf("5h 剩 %.0f%%", *q.PrimaryWindow.RemainingPercent))
+		if q.SecondaryWindow != nil && q.SecondaryWindow.RemainingPercent != nil {
+			parts = append(parts, fmt.Sprintf("周剩 %.0f%%", *q.SecondaryWindow.RemainingPercent))
+		}
+	}
+	if q.BalanceText != "" {
+		parts = append(parts, q.BalanceText)
+	}
+	if q.Tokens5h > 0 || q.Tokens7d > 0 {
+		if len(parts) == 0 {
+			parts = append(parts, fmt.Sprintf("5h %s · 周 %s", formatCompactTokensGo(q.Tokens5h), formatCompactTokensGo(q.Tokens7d)))
+		} else {
+			parts = append(parts, fmt.Sprintf("5h %s", formatCompactTokensGo(q.Tokens5h)))
+		}
+	}
+	if q.ContextUsed > 0 && q.ContextLimit > 0 {
+		pct := float64(q.ContextUsed) / float64(q.ContextLimit) * 100
+		parts = append(parts, fmt.Sprintf("Ctx %.0f%%", pct))
+	}
+	if q.LastTokPerSec > 0 {
+		parts = append(parts, fmt.Sprintf("%.1f tok/s", q.LastTokPerSec))
+	}
+	if len(parts) == 0 {
+		return "Ready"
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (c *HostEntryController) activeQuotaInline(ctx context.Context, targetHarness, sessionID string) string {
+	if c == nil || c.harnessMgr == nil {
+		return ""
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	list := c.harnessMgr.Quotas(qCtx, targetHarness, sessionID, false)
+	for _, q := range list {
+		if strings.EqualFold(q.Harness, targetHarness) {
+			return formatQuotaInline(q)
+		}
+	}
+	return ""
+}
+
+func (c *HostEntryController) buildQuotaCard(ctx context.Context, chatID, targetHarness, sessionID string, refresh bool) map[string]any {
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	list := c.harnessMgr.Quotas(qCtx, targetHarness, sessionID, refresh)
+
+	var sb strings.Builder
+	var active *harness.HarnessQuota
+	for i := range list {
+		if strings.EqualFold(list[i].Harness, targetHarness) {
+			active = &list[i]
+			break
+		}
+	}
+	if active == nil && len(list) > 0 {
+		active = &list[0]
+	}
+
+	if active != nil {
+		sb.WriteString(fmt.Sprintf("**当前 Harness**: `%s`", active.Harness))
+		if active.PlanType != "" {
+			sb.WriteString(fmt.Sprintf(" · Plan `%s`", active.PlanType))
+		}
+		sb.WriteString("\n")
+		if active.PrimaryWindow != nil && active.PrimaryWindow.RemainingPercent != nil {
+			eta := formatResetETAGo(active.PrimaryWindow.ResetsAt)
+			if eta != "" {
+				eta = " (" + eta + ")"
+			}
+			sb.WriteString(fmt.Sprintf("- **5h 剩余**: **%.0f%%**%s · 5h Tokens `%s`\n", *active.PrimaryWindow.RemainingPercent, eta, formatCompactTokensGo(active.Tokens5h)))
+		} else {
+			sb.WriteString(fmt.Sprintf("- **5h 用量**: `%s` tokens\n", formatCompactTokensGo(active.Tokens5h)))
+		}
+		if active.SecondaryWindow != nil && active.SecondaryWindow.RemainingPercent != nil {
+			eta := formatResetETAGo(active.SecondaryWindow.ResetsAt)
+			if eta != "" {
+				eta = " (" + eta + ")"
+			}
+			sb.WriteString(fmt.Sprintf("- **周额度剩余**: **%.0f%%**%s · 周 Tokens `%s`\n", *active.SecondaryWindow.RemainingPercent, eta, formatCompactTokensGo(active.Tokens7d)))
+		} else {
+			sb.WriteString(fmt.Sprintf("- **周用量**: `%s` tokens\n", formatCompactTokensGo(active.Tokens7d)))
+		}
+		if active.BalanceText != "" {
+			sb.WriteString(fmt.Sprintf("- **API 余额**: `%s`\n", active.BalanceText))
+		}
+		if active.ContextLimit > 0 {
+			pct := float64(active.ContextUsed) / float64(active.ContextLimit) * 100
+			sb.WriteString(fmt.Sprintf("- **上下文窗口**: `%s` / `%s` (**%.0f%%**)\n", formatCompactTokensGo(active.ContextUsed), formatCompactTokensGo(active.ContextLimit), pct))
+		} else if active.ContextUsed > 0 {
+			sb.WriteString(fmt.Sprintf("- **当前上下文**: `%s`\n", formatCompactTokensGo(active.ContextUsed)))
+		}
+		if active.LastTokPerSec > 0 {
+			sb.WriteString(fmt.Sprintf("- **最近吞吐**: `%.1f tok/s`\n", active.LastTokPerSec))
+		}
+		if active.Source != "" {
+			sb.WriteString(fmt.Sprintf("- **数据来源**: `%s`\n", active.Source))
+		}
+	}
+
+	if len(list) > 1 {
+		sb.WriteString("\n**其他 Harness 概览**\n")
+		for _, q := range list {
+			if active != nil && q.Harness == active.Harness {
+				continue
+			}
+			line := formatQuotaInline(q)
+			if q.PlanType != "" {
+				line = q.PlanType + " · " + line
+			}
+			sb.WriteString(fmt.Sprintf("- `%s`: %s\n", q.Harness, line))
+		}
+	}
+
+	buttons := []feishu.ChoiceButton{
+		{
+			Label: "刷新额度 · Refresh",
+			Type:  "primary",
+			Value: map[string]any{
+				"action":  "reins_refresh_quota",
+				"chat_id": chatID,
+				"harness": targetHarness,
+			},
+		},
+		{
+			Label: "切换模型 · Models",
+			Type:  "default",
+			Value: map[string]any{
+				"action":  "reins_open_models",
+				"chat_id": chatID,
+				"harness": targetHarness,
+			},
+		},
+	}
+	subtitle := "5h / Weekly Quota & Throughput"
+	if targetHarness != "" {
+		subtitle = targetHarness + " · " + subtitle
+	}
+	return feishu.BuildActionCardV2("Harness Quota · 额度与用量", subtitle, sb.String(), "OpenReins Telemetry", "blue", buttons)
 }
 
 func (c *HostEntryController) buildModesCard(chatID, targetHarness, activePerm string) map[string]any {

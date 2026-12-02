@@ -303,4 +303,16 @@ func TestFeishuDocsSheetsAndExportRouting(t *testing.T) {
 	if p := ParseMessage("刷新模型", nil, "antigravity", true); p == nil || p.Action != "models" || !p.RefreshModels {
 		t.Fatalf("expected models refresh action for 刷新模型, got %+v", p)
 	}
+	if p := ParseMessage("额度", nil, "antigravity", true); p == nil || p.Action != "quota" {
+		t.Fatalf("expected quota action for 额度, got %+v", p)
+	}
+	if p := ParseMessage("刷新额度", nil, "codex", true); p == nil || p.Action != "quota" || !p.RefreshModels {
+		t.Fatalf("expected quota refresh action for 刷新额度, got %+v", p)
+	}
+	if p := ParseMessage("同步", nil, "antigravity", true); p == nil || p.Action != "sync_session" {
+		t.Fatalf("expected sync_session action for 同步, got %+v", p)
+	}
+	if p := ParseMessage("/sync", nil, "antigravity", true); p == nil || p.Action != "sync_session" {
+		t.Fatalf("expected sync_session action for /sync, got %+v", p)
+	}
 }

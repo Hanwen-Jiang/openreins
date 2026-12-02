@@ -700,8 +700,9 @@ func (a *antigravityAdapter) StartRun(
 
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
-		deadline := time.Now().Add(30 * time.Minute)
-		for time.Now().Before(deadline) {
+		lastActivity := time.Now()
+		maxWall := time.Now().Add(6 * time.Hour)
+		for time.Now().Before(maxWall) {
 			select {
 			case <-runCtx.Done():
 				emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "cancelled"})
@@ -709,6 +710,7 @@ func (a *antigravityAdapter) StartRun(
 			case <-ticker.C:
 				evs, _ := a.GetTranscript(runCtx, scopes, scopes.DefaultScope(), convID)
 				stateMu.Lock()
+				prevSent := sentCount
 				for i := sentCount; i < len(evs); i++ {
 					emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "running", Event: evs[i]})
 				}
@@ -716,9 +718,15 @@ func (a *antigravityAdapter) StartRun(
 				curBaseline := baselineIdx
 				isResuming := resumingAnswer
 				stateMu.Unlock()
+				if len(evs) > prevSent || isResuming {
+					lastActivity = time.Now()
+				}
 
 				orStep, orQs, orRaw, orPending := inspectAGOpenReinsQuestion(home, convID)
 				askStep, qs, rawArgs, askPending := inspectAGPendingQuestion(home, convID)
+				if orPending || askPending {
+					lastActivity = time.Now()
+				}
 				if !orPending && !askPending && broker != nil {
 					stateMu.Lock()
 					for sIdx, aid := range handledAskSteps {
@@ -736,10 +744,14 @@ func (a *antigravityAdapter) StartRun(
 				if dm.call(runCtx, "GetConversation", map[string]any{"conversationId": convID}, &stOut) == nil {
 					runState := stOut.State.RunState
 					if runState == "RUN_STATE_RUNNING" {
+						lastActivity = time.Now()
 						stateMu.Lock()
 						sawRunning = true
 						idleStreak = 0
 						stateMu.Unlock()
+					} else if time.Since(lastActivity) > 20*time.Minute && !isResuming && !orPending && !askPending {
+						emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "error", Event: TranscriptEvent{Kind: "error", Content: "Antigravity idle timeout after 20m", Timestamp: time.Now().Unix()}})
+						return
 					}
 					if orPending && broker != nil {
 						stateMu.Lock()

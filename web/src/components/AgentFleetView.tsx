@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from "react";
 import { FileCode2, FolderSearch, GitCommit, Globe, Terminal } from "lucide-react";
-import type { ActiveRun, HarnessCatalog, HarnessProbe, SessionSummary } from "../types";
+import type { ActiveRun, HarnessCatalog, HarnessProbe, HarnessQuota, SessionSummary } from "../types";
 import { HARNESS_LABELS, HARNESS_ORDER } from "../lib/workspaces";
+import { formatQuotaShortSummary } from "./QuotaPill";
 import {
   AgentFleet,
   type FleetAction,
@@ -18,6 +19,7 @@ import { Button } from "./ui/button-clean";
 interface Props {
   probes: HarnessProbe[];
   catalogs: HarnessCatalog[];
+  quotas?: Record<string, HarnessQuota>;
   runs: Record<string, ActiveRun>;
   sessions: SessionSummary[];
   activeHarness: string;
@@ -39,6 +41,7 @@ const AUTONOMY_ACTIONS: AgentAction[] = [
 export const AgentFleetView: React.FC<Props> = ({
   probes,
   catalogs,
+  quotas,
   runs,
   sessions,
   activeHarness,
@@ -137,17 +140,21 @@ export const AgentFleetView: React.FC<Props> = ({
             ? `${runningCount} active run${runningCount > 1 ? "s" : ""} executing`
             : hSessions[0]?.title || `Ready · ${cat?.default_model || "profile default"}`;
 
+        const qShort = formatQuotaShortSummary(quotas?.[p.id]);
+        const baseModel = cat?.default_model || `Tier ${p.tier}`;
+        const modelLabel = qShort && qShort !== "Ready" ? `${baseModel} · ${qShort}` : baseModel;
+
         return {
           id: p.id,
           name: HARNESS_LABELS[p.id] || p.name,
-          model: cat?.default_model || `Tier ${p.tier}`,
+          model: modelLabel,
           avatar: <Avatar kind="agent" size={24} seed={p.id} working={status === "running"} />,
           task: summaryTask,
           status,
           children: children.length > 0 ? children : undefined,
         };
       });
-  }, [probes, catalogs, runList, sessions]);
+  }, [probes, catalogs, quotas, runList, sessions]);
 
   // Build affectUI AgentInbox tasks from runs & recent sessions
   const inboxTasks: AgentTask[] = useMemo(() => {

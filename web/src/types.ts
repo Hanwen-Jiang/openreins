@@ -267,3 +267,27 @@ export interface PromptAttachment {
   preview_url?: string;
   rel_path?: string;
 }
+
+export interface QuotaWindow {
+  label: string;
+  remaining_percent?: number;
+  used_percent?: number;
+  resets_at?: number;
+  window_minutes?: number;
+  tokens?: number;
+}
+
+export interface HarnessQuota {
+  harness: string;
+  source: string;
+  plan_type?: string;
+  primary_window?: QuotaWindow;
+  secondary_window?: QuotaWindow;
+  balance_text?: string;
+  tokens_5h: number;
+  tokens_7d: number;
+  context_used?: number;
+  context_limit?: number;
+  last_tok_per_sec?: number;
+  updated_at: number;
+}

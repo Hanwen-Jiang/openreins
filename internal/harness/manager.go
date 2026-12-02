@@ -130,6 +130,11 @@ func (m *Manager) CatalogsWithRefresh(refresh bool) []HarnessCatalog {
 	return BuildCatalogsCached(m.host.Scopes(), refresh)
 }
 
+// Quotas returns cached or freshly probed per-harness quota/rate-limit snapshots.
+func (m *Manager) Quotas(ctx context.Context, harnessID, sessionID string, refresh bool) []HarnessQuota {
+	return CollectQuotasCached(ctx, m.host.Scopes(), harnessID, sessionID, refresh)
+}
+
 // SubscribeRun attaches a live event listener for a specific runID, replays prior non-user events, and returns an unsubscribe closure.
 func (m *Manager) SubscribeRun(runID string, fn func(LiveEvent)) func() {
 	m.mu.Lock()
@@ -781,6 +786,15 @@ func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawM
 		}
 		_ = json.Unmarshal(params, &p)
 		return map[string]any{"catalogs": m.CatalogsWithRefresh(p.Refresh)}, nil, true
+
+	case "harness.quota":
+		var p struct {
+			Harness   string `json:"harness"`
+			SessionID string `json:"session_id"`
+			Refresh   bool   `json:"refresh"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return map[string]any{"quotas": m.Quotas(ctx, p.Harness, p.SessionID, p.Refresh)}, nil, true
 
 	case "harness.sessions":
 		var p struct {

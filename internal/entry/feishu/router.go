@@ -505,7 +505,7 @@ func isKnownHarnessName(raw string) bool {
 
 // DispatchPlan represents the parsed action from a Feishu message.
 type DispatchPlan struct {
-	Action          string // "help" | "hosts" | "roots" | "projects" | "project_group" | "sync_projects" | "bind_project" | "cd" | "use" | "models" | "model" | "mode" | "autoreview" | "review_last" | "export_doc" | "sessions" | "handoff" | "clear" | "run"
+	Action          string // "help" | "hosts" | "roots" | "projects" | "project_group" | "sync_projects" | "bind_project" | "cd" | "use" | "models" | "model" | "mode" | "quota" | "sync_session" | "autoreview" | "review_last" | "export_doc" | "sessions" | "handoff" | "clear" | "run"
 	Mode            string // "new" | "continue_quoted" | "continue_id" | "continue_index" | "continue_last"
 	ExplicitNew     bool
 	Harness         string
@@ -651,6 +651,18 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return parseModelPlan(rest)
 		case "mode", "perm", "permissions":
 			return &DispatchPlan{Action: "mode", PermissionMode: strings.ToLower(strings.TrimSpace(rest))}
+		case "quota", "usage", "额度", "剩余额度", "用量":
+			p := &DispatchPlan{Action: "quota"}
+			for _, f := range strings.Fields(rest) {
+				if strings.EqualFold(f, "refresh") || f == "刷新" {
+					p.RefreshModels = true
+				} else if p.Harness == "" {
+					p.Harness = normalizeHarnessAlias(f)
+				}
+			}
+			return p
+		case "sync", "同步":
+			return &DispatchPlan{Action: "sync_session", Instruction: strings.TrimSpace(rest)}
 		case "autoreview", "auto-review":
 			return &DispatchPlan{Action: "autoreview", TargetHarness: strings.TrimSpace(rest)}
 		case "review", "review-last":
@@ -743,6 +755,12 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "models"}
 		case "mode", "/mode", "permissions", "/permissions":
 			return &DispatchPlan{Action: "mode"}
+		case "quota", "/quota", "usage", "/usage", "额度", "剩余额度", "用量":
+			return &DispatchPlan{Action: "quota"}
+		case "刷新额度", "quota-refresh", "/quota-refresh":
+			return &DispatchPlan{Action: "quota", RefreshModels: true}
+		case "sync", "/sync", "同步", "同步结果":
+			return &DispatchPlan{Action: "sync_session"}
 		case "autoreview", "/autoreview", "auto-review", "自动审阅":
 			return &DispatchPlan{Action: "autoreview"}
 		case "review-last", "/review-last", "审阅":
@@ -767,6 +785,18 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return parseModelPlan(rest)
 		case "/mode", "mode", "/permissions", "permissions":
 			return &DispatchPlan{Action: "mode", PermissionMode: strings.ToLower(strings.TrimSpace(rest))}
+		case "/quota", "quota", "额度", "剩余额度":
+			p := &DispatchPlan{Action: "quota"}
+			for _, f := range strings.Fields(rest) {
+				if strings.EqualFold(f, "refresh") || f == "刷新" {
+					p.RefreshModels = true
+				} else if p.Harness == "" {
+					p.Harness = normalizeHarnessAlias(f)
+				}
+			}
+			return p
+		case "/sync", "sync", "同步":
+			return &DispatchPlan{Action: "sync_session", Instruction: rest}
 		case "/autoreview", "autoreview", "/auto-review":
 			return &DispatchPlan{Action: "autoreview", TargetHarness: strings.TrimSpace(rest)}
 		case "/review-last", "review-last", "审阅":

@@ -703,3 +703,87 @@ func TestSystemMessageExtractionAndLiveModelParsing(t *testing.T) {
 		t.Fatalf("NormalizeCatalogEffort custom model = %q, want xhigh", got)
 	}
 }
+
+func TestQuotaRolloutAndTelemetry(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+	// 1. Codex rollout parsing: prefer limit_id == "codex" over null "premium",
+	// accumulate 5h/7d token windows, extract context window, and reset expired resets_at to 100%.
+	rolloutPath := filepath.Join(tmp, "rollout-active-sess-1.jsonl")
+	ts1 := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	ts2 := now.Add(-2 * time.Minute).Format(time.RFC3339)
+	tsOld := now.Add(-48 * time.Hour).Format(time.RFC3339)
+	futureReset := now.Add(3 * time.Hour).Unix()
+	pastReset := now.Add(-1 * time.Hour).Unix()
+
+	rolloutLines := []string{
+		`{"timestamp":"` + tsOld + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":5000},"model_context_window":272000},"rate_limits":{"limit_id":"codex","plan_type":"plus","primary":{"used_percent":40,"window_minutes":300,"resets_at":` + int64Str(pastReset) + `},"secondary":{"used_percent":25,"window_minutes":10080,"resets_at":` + int64Str(futureReset) + `}}}}`,
+		`{"timestamp":"` + ts1 + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":12000},"model_context_window":272000},"rate_limits":{"limit_id":"codex","plan_type":"plus","primary":{"used_percent":22,"window_minutes":300,"resets_at":` + int64Str(futureReset) + `},"secondary":{"used_percent":18,"window_minutes":10080,"resets_at":` + int64Str(futureReset) + `},"credits":{"has_credits":true,"balance":"14.50"}}}}`,
+		`{"timestamp":"` + ts2 + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":3000},"model_context_window":272000},"rate_limits":{"limit_id":"premium","primary":null,"secondary":null}}}`,
+	}
+	if err := os.WriteFile(rolloutPath, []byte(strings.Join(rolloutLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rl, t5h, t7d, ctxUsed, ctxLimit := parseCodexRolloutQuotaData([]string{rolloutPath}, "sess-1", now)
+	if rl == nil || rl.LimitID != "codex" {
+		t.Fatalf("expected codex rate limit preferred over null premium, got %+v", rl)
+	}
+	if t5h != 15000 || t7d != 20000 {
+		t.Fatalf("expected tokens 5h=15000 7d=20000, got t5h=%d t7d=%d", t5h, t7d)
+	}
+	if ctxUsed != 3000 || ctxLimit != 272000 {
+		t.Fatalf("expected context 3000/272000, got %d/%d", ctxUsed, ctxLimit)
+	}
+
+	var q HarnessQuota
+	q.Tokens5h = t5h
+	q.Tokens7d = t7d
+	applyCodexRateLimitToQuota(&q, rl, now.Unix())
+	if q.PrimaryWindow == nil || q.PrimaryWindow.RemainingPercent == nil || int(*q.PrimaryWindow.RemainingPercent) != 78 {
+		t.Fatalf("expected 5h remaining 78%%, got %+v", q.PrimaryWindow)
+	}
+	if q.SecondaryWindow == nil || q.SecondaryWindow.RemainingPercent == nil || int(*q.SecondaryWindow.RemainingPercent) != 82 {
+		t.Fatalf("expected weekly remaining 82%%, got %+v", q.SecondaryWindow)
+	}
+	if q.BalanceText != "$14.50" || q.PlanType != "plus" {
+		t.Fatalf("unexpected credits/plan: balance=%q plan=%q", q.BalanceText, q.PlanType)
+	}
+
+	// Expired resets_at must reset remaining percent back to 100%
+	var expiredQ HarnessQuota
+	applyCodexRateLimitToQuota(&expiredQ, &codexRateLimitPayloadRaw{
+		LimitID: "codex",
+		Primary: &codexRateLimitWindowRaw{UsedPercent: 95, WindowMinutes: 300, ResetsAt: pastReset},
+	}, now.Unix())
+	if expiredQ.PrimaryWindow == nil || expiredQ.PrimaryWindow.RemainingPercent == nil || int(*expiredQ.PrimaryWindow.RemainingPercent) != 100 {
+		t.Fatalf("expected expired window reset to 100%% remaining, got %+v", expiredQ.PrimaryWindow)
+	}
+
+	// 2. Antigravity transcript token & tok/s parsing
+	agPath := filepath.Join(tmp, "transcript.jsonl")
+	agLines := []string{
+		`{"type":"PLANNER_RESPONSE","created_at":"` + now.Add(-36*time.Hour).Format(time.RFC3339) + `","input_tokens":5000,"output_tokens":100,"cache_read_tokens":0}`,
+		`{"type":"PLANNER_RESPONSE","created_at":"` + now.Add(-15*time.Second).Format(time.RFC3339) + `","input_tokens":1000,"output_tokens":200,"cache_read_tokens":500}`,
+		`{"type":"PLANNER_RESPONSE","created_at":"` + now.Add(-5*time.Second).Format(time.RFC3339) + `","input_tokens":1500,"output_tokens":400,"cache_read_tokens":1000}`,
+	}
+	if err := os.WriteFile(agPath, []byte(strings.Join(agLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agStats := parseAGTranscriptQuota(agPath, now)
+	if agStats.tokens5h != 3100 || agStats.tokens7d != 8200 {
+		t.Fatalf("expected ag tokens 5h=3100 7d=8200, got %+v", agStats)
+	}
+	if agStats.ctxUsed != 2900 {
+		t.Fatalf("expected ag ctxUsed=2900, got %d", agStats.ctxUsed)
+	}
+	if agStats.lastTokPerSec < 39 || agStats.lastTokPerSec > 41 {
+		t.Fatalf("expected ~40 tok/s over 10s span for 400 output tokens, got %v", agStats.lastTokPerSec)
+	}
+}
+
+func int64Str(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

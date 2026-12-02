@@ -5,6 +5,7 @@ import type { HostInfo } from "../types";
 import type { HarnessesController } from "../lib/useHarnessesController";
 import { HARNESS_LABELS } from "../lib/workspaces";
 import { AgentComposer } from "./AgentComposer";
+import { formatQuotaShortSummary } from "./QuotaPill";
 import { SessionDecisionDock, SessionThread } from "./SessionThread";
 import { AgentInbox, type AgentTask } from "./ui/agent-inbox-clean";
 import { Avatar } from "./ui/avatar-clean";
@@ -34,6 +35,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
   const {
     probes,
     catalogs,
+    quotas,
     runs,
     probesLoading,
     transcriptLoading,
@@ -50,6 +52,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
     setRootId,
     changeHarness,
     refreshCatalogs,
+    refreshQuotas,
     submitComposerRun,
     triggerReview,
     applyReviewFix,
@@ -147,6 +150,8 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
                 onChangeScope={setScope}
                 onChangeRoot={setRootId}
                 onRefreshCatalogs={refreshCatalogs}
+                quotas={quotas}
+                onRefreshQuotas={() => refreshQuotas(true)}
                 onSubmitRun={submitComposerRun}
                 onCancelRun={() => activeRun && cancelRun(activeRun.run_id)}
               />
@@ -177,6 +182,13 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
                     cat?.models.find((m) => m.id === cat.default_model)?.label ||
                     cat?.default_model ||
                     h.scopes.map((s) => s.scope).join(" · ");
+                  const qShort = formatQuotaShortSummary(quotas[h.id]);
+                  const cardDesc =
+                    qShort && qShort !== "Ready"
+                      ? defLabel
+                        ? `${defLabel} · ${qShort}`
+                        : qShort
+                      : defLabel;
                   return (
                     <Card
                       key={h.id}
@@ -191,7 +203,7 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
                             {HARNESS_LABELS[h.id] || h.name}
                           </button>
                         }
-                        description={defLabel}
+                        description={cardDesc}
                         action={
                           h.running ? (
                             <Badge tone="info" live>Live</Badge>
@@ -272,6 +284,8 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, controller, queu
         onChangeScope={setScope}
         onChangeRoot={setRootId}
         onRefreshCatalogs={refreshCatalogs}
+        quotas={quotas}
+        onRefreshQuotas={() => refreshQuotas(true)}
         onSubmitRun={submitComposerRun}
         onCancelRun={() => activeRun && cancelRun(activeRun.run_id)}
       />

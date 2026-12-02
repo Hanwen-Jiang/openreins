@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { FileEdit, FileText, GitCompare, Globe, Search, Terminal, Wrench } from "lucide-react";
+import { FileEdit, FileText, GitCompare, Globe, Paperclip, Search, Terminal, Wrench } from "lucide-react";
 import type { ActiveRun, QuestionItem, TranscriptEvent } from "../types";
 import { MarkdownContent } from "../lib/markdown";
 import { HARNESS_LABELS } from "../lib/workspaces";
@@ -163,8 +163,7 @@ export const SessionThread: React.FC<Props> = ({
   const waitingApproval =
     lastSeg?.type === "event" &&
     (lastSeg.event.kind === "approval_request" || lastSeg.event.kind === "question_request");
-  const hasLiveThinking = lastSeg?.type === "thinking_group";
-  const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval && !hasLiveThinking;
+  const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval;
 
   return (
     <div style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
@@ -243,9 +242,47 @@ export const SessionThread: React.FC<Props> = ({
 
         const ev = seg.event;
         if (ev.kind === "user") {
+          const parsed = parseUserBubbleContent(ev.content || "");
           return (
             <div key={`u_${ev.index}_${i}`} style={{ display: "flex", justifyContent: "flex-end" }}>
-              <div className="user-bubble">{ev.content}</div>
+              <div className="user-bubble">
+                {parsed.attachments.length > 0 && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: 6,
+                      marginBottom: parsed.body ? 8 : 0,
+                    }}
+                  >
+                    {parsed.attachments.map((att, idx) => (
+                      <span
+                        key={`${att}_${idx}`}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          padding: "3px 8px",
+                          borderRadius: 8,
+                          background: "rgba(255, 255, 255, 0.14)",
+                          border: "1px solid rgba(255, 255, 255, 0.2)",
+                          fontSize: 11.5,
+                          lineHeight: 1.35,
+                          maxWidth: 260,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={att}
+                      >
+                        <Paperclip size={11} style={{ flexShrink: 0, opacity: 0.85 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{att}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {parsed.body}
+              </div>
             </div>
           );
         }
@@ -334,7 +371,7 @@ export const SessionThread: React.FC<Props> = ({
 
       {shouldShowThinking && (
         <div style={{ paddingLeft: 36 }}>
-          <ThinkingLoader phases={["Thinking"]} size="sm" variant="pill" />
+          <ThinkingLoader phases={["Thinking", "Working…"]} size="sm" variant="pill" />
         </div>
       )}
 
@@ -731,4 +768,31 @@ function buildGroupLabel(tools: MergedTool[]): string {
   const allCmd = tools.every((t) => /run|cmd|bash|exec|command|shell/i.test(t.tool_name || ""));
   if (allCmd) return `Ran ${n} commands`;
   return `Worked through ${n} tool calls`;
+}
+
+function parseUserBubbleContent(raw: string): { attachments: string[]; body: string } {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("Attached context:\n")) {
+    return { attachments: [], body: raw };
+  }
+  const rest = trimmed.slice("Attached context:\n".length);
+  const splitIdx = rest.indexOf("\n\n");
+  const headerBlock = splitIdx >= 0 ? rest.slice(0, splitIdx) : rest;
+  const body = splitIdx >= 0 ? rest.slice(splitIdx + 2) : "";
+  const attachments: string[] = [];
+  for (const line of headerBlock.split("\n")) {
+    const clean = line.trim().replace(/^-\s*/, "");
+    if (!clean) continue;
+    // Extract concise filename / label if formatted as `image: /path/to/file` or `/tmp/.../name`
+    const backtickMatch = clean.match(/`([^`]+)`/);
+    if (backtickMatch?.[1]) {
+      attachments.push(backtickMatch[1]);
+      continue;
+    }
+    const colonPath = clean.match(/^[^:]+:\s*(.+)$/);
+    const candidate = colonPath?.[1] || clean;
+    const parts = candidate.split(/[\\/]/).filter(Boolean);
+    attachments.push(parts.length > 0 ? parts[parts.length - 1] : clean);
+  }
+  return { attachments, body };
 }

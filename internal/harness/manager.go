@@ -391,6 +391,10 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 			if ev.Status != "" {
 				r.Status = ev.Status
 			}
+			if ev.Event.Kind == "user" && len(r.Events) > 0 && r.Events[len(r.Events)-1].Kind == "user" {
+				m.mu.Unlock()
+				return
+			}
 			if ev.Event.Kind != "" {
 				ev.Event.Index = len(r.Events)
 				r.Events = append(r.Events, ev.Event)
@@ -734,6 +738,8 @@ func ComposeHandoffPrompt(req HandoffRequest, transcript []TranscriptEvent, gitS
 func stageRunAttachments(runID, scopeName string, scopes *scope.Manager, atts []PromptAttachment) []string {
 	var lines []string
 	var stageDir string
+	seenB64 := make(map[string]bool, len(atts))
+	usedNames := make(map[string]int, len(atts))
 	for _, att := range atts {
 		if rel := strings.TrimSpace(att.RelPath); rel != "" {
 			lines = append(lines, "- Workspace reference: @"+rel)
@@ -743,6 +749,10 @@ func stageRunAttachments(runID, scopeName string, scopes *scope.Manager, atts []
 			continue
 		}
 		b64 := strings.TrimSpace(att.DataB64)
+		if seenB64[b64] {
+			continue
+		}
+		seenB64[b64] = true
 		if comma := strings.Index(b64, ","); comma > 0 && strings.HasPrefix(b64[:comma], "data:") {
 			b64 = b64[comma+1:]
 		}
@@ -759,6 +769,12 @@ func stageRunAttachments(runID, scopeName string, scopes *scope.Manager, atts []
 		safeName := filepath.Base(strings.TrimSpace(att.Name))
 		if safeName == "" || safeName == "." || safeName == ".." {
 			safeName = "attachment-" + randHex(3)
+		}
+		usedNames[safeName]++
+		if usedNames[safeName] > 1 {
+			ext := filepath.Ext(safeName)
+			stem := strings.TrimSuffix(safeName, ext)
+			safeName = fmt.Sprintf("%s-%d%s", stem, usedNames[safeName], ext)
 		}
 		dst := filepath.Join(stageDir, safeName)
 		if werr := os.WriteFile(dst, raw, 0o600); werr != nil {

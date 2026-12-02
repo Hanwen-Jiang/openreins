@@ -2106,7 +2106,7 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 	lastCategory := ""
 	const maxDisplayedModels = 24
 	addOption := func(opt harness.ModelOption) {
-		canon := strings.TrimPrefix(opt.ID, "orchestrator:")
+		canon := opt.ID
 		if canon == "" || seen[canon] {
 			return
 		}
@@ -2125,10 +2125,11 @@ func (c *HostEntryController) buildModelsCard(chatID, targetHarness, activeModel
 		}
 
 		var metaParts []string
-		isOrch := strings.HasPrefix(canon, "gemini-pro-orchestrator") || strings.Contains(strings.ToLower(opt.Category), "orchestrator")
+		isOrch := strings.HasPrefix(canon, "orchestrator:") || strings.Contains(strings.ToLower(opt.Category), "orchestrator")
 		if isOrch && opt.ThinkingModel != "" {
-			metaParts = append(metaParts, "_("+opt.ThinkingModel+")_ · Auto 2-Phase")
-		} else if len(opt.Efforts) > 0 {
+			metaParts = append(metaParts, "_(Planner: "+opt.ThinkingModel+")_")
+		}
+		if len(opt.Efforts) > 0 {
 			metaParts = append(metaParts, "["+strings.Join(opt.Efforts, "/")+"]")
 		} else {
 			metaParts = append(metaParts, "_(Fixed tier)_")

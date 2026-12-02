@@ -754,11 +754,14 @@ func (a *antigravityAdapter) StartRun(
 				evs, _ := a.GetTranscript(runCtx, scopes, scopes.DefaultScope(), convID)
 				stateMu.Lock()
 				prevSent := sentCount
+				curBaseline := baselineIdx
 				for i := sentCount; i < len(evs); i++ {
+					if i == curBaseline && evs[i].Kind == "user" {
+						continue
+					}
 					emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "running", Event: evs[i]})
 				}
 				sentCount = len(evs)
-				curBaseline := baselineIdx
 				isResuming := resumingAnswer
 				stateMu.Unlock()
 				if len(evs) > prevSent || isResuming {
@@ -856,7 +859,11 @@ func (a *antigravityAdapter) StartRun(
 							}
 							finalEvs, _ := a.GetTranscript(runCtx, scopes, scopes.DefaultScope(), convID)
 							stateMu.Lock()
+							curBase := baselineIdx
 							for i := sentCount; i < len(finalEvs); i++ {
+								if i == curBase && finalEvs[i].Kind == "user" {
+									continue
+								}
 								emit(LiveEvent{RunID: req.RunID, Harness: "antigravity", Scope: scopes.DefaultScope(), SessionID: convID, Status: "running", Event: finalEvs[i]})
 							}
 							sentCount = len(finalEvs)

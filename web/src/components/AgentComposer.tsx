@@ -236,17 +236,21 @@ export const AgentComposer: React.FC<Props> = ({
       const reader = new FileReader();
       reader.onload = () => {
         const result = typeof reader.result === "string" ? reader.result : "";
+        if (!result) return;
         const isImg = file.type.startsWith("image/");
-        setAttachments((prev) => [
-          ...prev,
-          {
-            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            name: file.name || (isImg ? "screenshot.png" : "file"),
-            mime_type: file.type || "application/octet-stream",
-            data_b64: result,
-            preview_url: isImg ? result : undefined,
-          },
-        ]);
+        setAttachments((prev) => {
+          if (prev.some((p) => p.data_b64 && p.data_b64 === result)) return prev;
+          return [
+            ...prev,
+            {
+              id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              name: file.name || (isImg ? "screenshot.png" : "file"),
+              mime_type: file.type || "application/octet-stream",
+              data_b64: result,
+              preview_url: isImg ? result : undefined,
+            },
+          ];
+        });
       };
       reader.readAsDataURL(file);
     });

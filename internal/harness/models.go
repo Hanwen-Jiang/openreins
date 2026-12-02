@@ -163,42 +163,12 @@ type agFamilySpec struct {
 }
 
 var agFamilySpecs = map[string]agFamilySpec{
-	"gemini-pro-orchestrator-neon": {
-		Label:         "Orchestrator · Neon",
-		Category:      "Two-Phase Orchestrators",
-		ThinkingModel: "Think: Gemini 4 Neon",
-		Badge:         "Frontier",
-		Description:   "Neon deep-thinking planner → fast Hydrogen executor",
-		Speed:         3,
-		Quality:       5,
-		Cost:          5,
-	},
-	"gemini-pro-orchestrator-argon": {
-		Label:         "Orchestrator · Argon",
-		Category:      "Two-Phase Orchestrators",
-		ThinkingModel: "Think: Gemini 4 Argon",
-		Badge:         "Balanced",
-		Description:   "Argon reasoning planner → fast Hydrogen executor",
-		Speed:         4,
-		Quality:       5,
-		Cost:          4,
-	},
-	"gemini-pro-orchestrator": {
-		Label:         "Orchestrator · Hydrogen",
-		Category:      "Two-Phase Orchestrators",
-		ThinkingModel: "Think: Gemini 4 Hydrogen",
-		Badge:         "Agile",
-		Description:   "Hydrogen planner → fast executor for agile multi-step work",
-		Speed:         4,
-		Quality:       4,
-		Cost:          3,
-	},
 	"gemini-4-hydrogen": {
 		Label:         "Gemini 4 Hydrogen",
 		Category:      "Direct Reasoning Models",
 		ThinkingModel: "Gemini 4 Hydrogen",
 		Badge:         "Default",
-		Description:   "Flagship full-stack coding & agentic execution",
+		Description:   "Full-stack coding & agentic execution",
 		Speed:         4,
 		Quality:       5,
 		Cost:          3,
@@ -208,7 +178,7 @@ var agFamilySpecs = map[string]agFamilySpec{
 		Category:      "Direct Reasoning Models",
 		ThinkingModel: "Gemini 4 Neon",
 		Badge:         "New",
-		Description:   "Frontier deep reasoning & complex system architecture",
+		Description:   "Frontier deep reasoning & complex architecture",
 		Speed:         3,
 		Quality:       5,
 		Cost:          5,
@@ -218,7 +188,7 @@ var agFamilySpecs = map[string]agFamilySpec{
 		Category:      "Direct Reasoning Models",
 		ThinkingModel: "Hydrogen Tiered",
 		Badge:         "High/XHigh",
-		Description:   "High-depth tiered compute (supports High & XHigh only)",
+		Description:   "Tiered depth compute (High & XHigh)",
 		Speed:         3,
 		Quality:       5,
 		Cost:          4,
@@ -246,9 +216,9 @@ var agFamilySpecs = map[string]agFamilySpec{
 	"claude-opus-5-5": {
 		Label:         "Claude Opus 5.5",
 		Category:      "Direct Reasoning Models",
-		ThinkingModel: "Anthropic Opus 5.5",
+		ThinkingModel: "Opus 5.5",
 		Badge:         "Max Quality",
-		Description:   "Deep architecture, nuanced refactoring & code review",
+		Description:   "Deep architecture, refactoring & review",
 		Speed:         2,
 		Quality:       5,
 		Cost:          5,
@@ -256,7 +226,7 @@ var agFamilySpecs = map[string]agFamilySpec{
 	"claude-sonnet-5-5": {
 		Label:         "Claude Sonnet 5.5",
 		Category:      "Direct Reasoning Models",
-		ThinkingModel: "Anthropic Sonnet 5.5",
+		ThinkingModel: "Sonnet 5.5",
 		Badge:         "",
 		Description:   "Fast, reliable daily software engineering",
 		Speed:         4,
@@ -268,7 +238,7 @@ var agFamilySpecs = map[string]agFamilySpec{
 		Category:      "Fast & Lightweight",
 		ThinkingModel: "Flash Tiered",
 		Badge:         "Fast",
-		Description:   "High-throughput rapid iteration (fixed reasoning tier)",
+		Description:   "High-throughput rapid iteration",
 		Speed:         5,
 		Quality:       4,
 		Cost:          2,
@@ -297,9 +267,6 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 		efforts []string
 	}
 	order := []string{
-		"gemini-pro-orchestrator-neon",
-		"gemini-pro-orchestrator-argon",
-		"gemini-pro-orchestrator",
 		"gemini-4-hydrogen",
 		"gemini-4-neon",
 		"gemini-4-hydrogen-tiered",
@@ -314,7 +281,12 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 
 	families := map[string]*familyMeta{}
 	var dynamicKeys []string
+	hasOrchestratorRuntime := false
 	for _, exact := range avail {
+		if strings.HasPrefix(exact, "gemini-pro-orchestrator") {
+			hasOrchestratorRuntime = true
+			continue
+		}
 		base := exact
 		eff := ""
 		for _, candEff := range effortSuffixes {
@@ -336,11 +308,7 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 					Quality:     4,
 					Cost:        3,
 				}
-				if strings.Contains(base, "orchestrator") {
-					spec.Category = "Two-Phase Orchestrators"
-					spec.ThinkingModel = "Planner: " + base
-					spec.Description = "Two-phase Plan → Execute orchestrator"
-				} else if strings.HasPrefix(base, "gemini-4-") || strings.Contains(base, "-5-5") {
+				if strings.HasPrefix(base, "gemini-4-") || strings.Contains(base, "-5-5") {
 					spec.Badge = "New"
 				}
 			}
@@ -371,16 +339,9 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 		"max":     6,
 		"ultra":   7,
 	}
-	var models []ModelOption
-	used := map[string]bool{}
-	appendFamily := func(base string) {
-		fm, ok := families[base]
-		if !ok || used[base] {
-			return
-		}
-		used[base] = true
-		sortedEff := make([]string, len(fm.efforts))
-		copy(sortedEff, fm.efforts)
+	sortFamilyEfforts := func(rawEffs []string) ([]string, string) {
+		sortedEff := make([]string, len(rawEffs))
+		copy(sortedEff, rawEffs)
 		for i := 0; i < len(sortedEff); i++ {
 			for j := i + 1; j < len(sortedEff); j++ {
 				if effortOrder[sortedEff[j]] < effortOrder[sortedEff[i]] {
@@ -403,6 +364,55 @@ func buildAntigravityModelCatalog(avail []string) ([]ModelOption, string, string
 				}
 			}
 		}
+		return sortedEff, defEff
+	}
+
+	var models []ModelOption
+	// Synthesize Orchestrators strictly from live orchestrator-model-roles present in `avail`,
+	// inheriting the thinking model's real supported effort tiers.
+	if hasOrchestratorRuntime {
+		orchRoleOrder := []struct {
+			planner string
+			label   string
+			think   string
+			desc    string
+			badge   string
+		}{
+			{"gemini-4-carbon", "Orchestrator · Carbon", "Gemini 4 Carbon", "Gemini 4 Carbon planner → Hydrogen executor", "Balanced"},
+			{"gemini-4-neon", "Orchestrator · Neon", "Gemini 4 Neon", "Gemini 4 Neon planner → Hydrogen executor", "Frontier"},
+			{"claude-opus-5-5", "Orchestrator · Opus 5.5", "Claude Opus 5.5", "Claude Opus 5.5 planner → Hydrogen executor", "Max Quality"},
+			{"gemini-4-argon", "Orchestrator · Argon", "Gemini 4 Argon", "Gemini 4 Argon planner → Hydrogen executor", "Agile"},
+		}
+		for _, role := range orchRoleOrder {
+			fm, ok := families[role.planner]
+			if !ok {
+				continue
+			}
+			sortedEff, defEff := sortFamilyEfforts(fm.efforts)
+			models = append(models, ModelOption{
+				ID:            "orchestrator:" + role.planner,
+				Label:         role.label,
+				Description:   role.desc,
+				Category:      "Orchestrators",
+				ThinkingModel: role.think,
+				Badge:         role.badge,
+				Speed:         fm.spec.Speed,
+				Quality:       fm.spec.Quality,
+				Cost:          fm.spec.Cost,
+				DefaultEffort: defEff,
+				Efforts:       sortedEff,
+			})
+		}
+	}
+
+	used := map[string]bool{}
+	appendFamily := func(base string) {
+		fm, ok := families[base]
+		if !ok || used[base] {
+			return
+		}
+		used[base] = true
+		sortedEff, defEff := sortFamilyEfforts(fm.efforts)
 		models = append(models, ModelOption{
 			ID:            fm.base,
 			Label:         fm.spec.Label,
@@ -442,29 +452,37 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 // NormalizeCatalogEffort clamps or clears an effort string so it always matches the target model's supported tiers.
 func NormalizeCatalogEffort(cat HarnessCatalog, modelID, effort string) string {
 	targetID := strings.TrimSpace(modelID)
-	if strings.HasPrefix(targetID, "orchestrator:") {
-		targetID = strings.TrimPrefix(targetID, "orchestrator:")
-	} else if targetID == "orchestrator" {
-		targetID = "gemini-pro-orchestrator"
+	switch targetID {
+	case "orchestrator", "gemini-pro-orchestrator":
+		targetID = "orchestrator:gemini-4-carbon"
+	case "gemini-pro-orchestrator-neon":
+		targetID = "orchestrator:gemini-4-neon"
+	case "gemini-pro-orchestrator-argon":
+		targetID = "orchestrator:gemini-4-argon"
 	}
 
-	var matched *ModelOption
-	for i := range cat.Models {
-		m := &cat.Models[i]
-		if m.ID == targetID || m.ID == modelID {
-			matched = m
-			break
-		}
-		for j := range m.Submodels {
-			sm := &m.Submodels[j]
-			if sm.ID == targetID || sm.ID == modelID {
-				matched = sm
-				break
+	findModel := func(id string) *ModelOption {
+		for i := range cat.Models {
+			m := &cat.Models[i]
+			if m.ID == id {
+				return m
+			}
+			for j := range m.Submodels {
+				sm := &m.Submodels[j]
+				if sm.ID == id {
+					return sm
+				}
 			}
 		}
-		if matched != nil {
-			break
-		}
+		return nil
+	}
+
+	matched := findModel(targetID)
+	if matched == nil && targetID != modelID {
+		matched = findModel(strings.TrimSpace(modelID))
+	}
+	if matched == nil && strings.HasPrefix(targetID, "orchestrator:") {
+		matched = findModel(strings.TrimPrefix(targetID, "orchestrator:"))
 	}
 	eff := strings.ToLower(strings.TrimSpace(effort))
 	if matched == nil {
@@ -494,10 +512,27 @@ func NormalizeCatalogEffort(cat HarnessCatalog, modelID, effort string) string {
 func ResolveAntigravityModelID(model, effort string) string {
 	m := strings.TrimSpace(model)
 	eff := strings.ToLower(strings.TrimSpace(effort))
+	switch m {
+	case "orchestrator", "gemini-pro-orchestrator":
+		m = "orchestrator:gemini-4-carbon"
+	case "gemini-pro-orchestrator-neon":
+		m = "orchestrator:gemini-4-neon"
+	case "gemini-pro-orchestrator-argon":
+		m = "orchestrator:gemini-4-argon"
+	}
 	if strings.HasPrefix(m, "orchestrator:") {
-		m = strings.TrimPrefix(m, "orchestrator:")
-	} else if m == "orchestrator" {
-		m = "gemini-pro-orchestrator"
+		planner := strings.TrimPrefix(m, "orchestrator:")
+		if eff == "" || eff == "high" {
+			switch planner {
+			case "gemini-4-carbon":
+				return "gemini-pro-orchestrator"
+			case "gemini-4-neon":
+				return "gemini-pro-orchestrator-neon"
+			case "gemini-4-argon":
+				return "gemini-pro-orchestrator-argon"
+			}
+		}
+		m = planner
 	}
 	switch m {
 	case "", "pro":
@@ -506,9 +541,6 @@ func ResolveAntigravityModelID(model, effort string) string {
 		return "gemini-3.8-flash-tiered"
 	case "flash_lite":
 		return "gemini-3.5-flash-lite"
-	}
-	if strings.HasPrefix(m, "gemini-pro-orchestrator") {
-		return m
 	}
 	// Exact single-variant IDs or already effort-suffixed IDs pass through untouched
 	for _, sfx := range []string{"-xhigh", "-high", "-medium", "-low", "-max", "-ultra", "-minimal", "-tiered", "-lite"} {

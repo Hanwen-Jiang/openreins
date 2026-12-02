@@ -594,6 +594,13 @@ export const App: React.FC = () => {
                               controller.selectedSession?.id === s.id &&
                               controller.selectedSession?.harness === s.harness &&
                               activeTab === "assistant";
+                            const hasLiveRun = Object.values(controller.runs).some(
+                              (r) =>
+                                r.harness === s.harness &&
+                                r.session_id === s.id &&
+                                (r.status === "running" || r.status === "waiting_approval")
+                            );
+                            const isSessRunning = s.status === "running" || hasLiveRun;
                             return (
                               <button
                                 type="button"
@@ -606,13 +613,21 @@ export const App: React.FC = () => {
                                 title={`${HARNESS_LABELS[s.harness] || s.harness} · ${s.title}`}
                               >
                                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                                  <Avatar kind="agent" size={20} seed={s.harness} working={s.status === "running"} />
+                                  <Avatar kind="agent" size={20} seed={s.harness} working={isSessRunning} />
                                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                     {s.title}
                                   </span>
                                 </span>
-                                <span className="tabular" style={{ fontSize: 10.5, color: "var(--muted)", flexShrink: 0 }}>
-                                  {formatRelTime(s.updated_at)}
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                                  {isSessRunning ? (
+                                    <Badge tone="info" live>
+                                      Live
+                                    </Badge>
+                                  ) : (
+                                    <span className="tabular" style={{ fontSize: 10.5, color: "var(--muted)" }}>
+                                      {formatRelTime(s.updated_at)}
+                                    </span>
+                                  )}
                                 </span>
                               </button>
                             );

@@ -545,21 +545,29 @@ func TestModelCatalogOrchestratorsAndDynamicEfforts(t *testing.T) {
 		byID[m.ID] = m
 	}
 
-	// 1. All 3 Orchestrator variants must have distinct labels, thinking models, descriptions, and zero effort tiers.
-	orchIDs := []string{"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon", "gemini-pro-orchestrator"}
+	// 1. All 3 Orchestrator variants (Carbon, Neon, Opus 5.5) must be synthesized from live avail,
+	// inherit thinking-model effort tiers, and NOT emit Argon when gemini-4-argon is absent from avail.
+	if _, hasArgon := byID["orchestrator:gemini-4-argon"]; hasArgon {
+		t.Fatalf("did not expect orchestrator:gemini-4-argon when gemini-4-argon is absent from avail")
+	}
+	wantOrchs := map[string]string{
+		"orchestrator:gemini-4-carbon": "low,medium,high",
+		"orchestrator:gemini-4-neon":   "low,medium,high,xhigh",
+		"orchestrator:claude-opus-5-5": "low,medium,high",
+	}
 	seenThink := make(map[string]bool)
 	seenDesc := make(map[string]bool)
 	seenLabel := make(map[string]bool)
-	for _, oid := range orchIDs {
+	for oid, wantEff := range wantOrchs {
 		opt, ok := byID[oid]
 		if !ok {
 			t.Fatalf("missing orchestrator %q in catalog", oid)
 		}
-		if opt.Category != "Two-Phase Orchestrators" {
+		if opt.Category != "Orchestrators" {
 			t.Fatalf("unexpected category for %q: %q", oid, opt.Category)
 		}
-		if len(opt.Efforts) != 0 {
-			t.Fatalf("expected 0 effort tiers for orchestrator %q, got %v", oid, opt.Efforts)
+		if gotEff := strings.Join(opt.Efforts, ","); gotEff != wantEff {
+			t.Fatalf("orchestrator %q efforts=%q, want %q", oid, gotEff, wantEff)
 		}
 		if opt.ThinkingModel == "" || seenThink[opt.ThinkingModel] {
 			t.Fatalf("non-distinct ThinkingModel for %q: %q", oid, opt.ThinkingModel)
@@ -595,7 +603,7 @@ func TestModelCatalogOrchestratorsAndDynamicEfforts(t *testing.T) {
 		}
 	}
 
-	// 3. NormalizeCatalogEffort must clamp or clear stale efforts cleanly.
+	// 3. NormalizeCatalogEffort must clamp or preserve efforts matching each Orchestrator's thinking model.
 	cat := HarnessCatalog{Harness: "antigravity", Models: models}
 	if got := NormalizeCatalogEffort(cat, "gemini-4-hydrogen-tiered", "low"); got != "high" {
 		t.Fatalf("NormalizeCatalogEffort tiered(low)=%q, want high", got)
@@ -603,8 +611,14 @@ func TestModelCatalogOrchestratorsAndDynamicEfforts(t *testing.T) {
 	if got := NormalizeCatalogEffort(cat, "gemini-4-neon", "xhigh"); got != "xhigh" {
 		t.Fatalf("NormalizeCatalogEffort neon(xhigh)=%q, want xhigh", got)
 	}
-	if got := NormalizeCatalogEffort(cat, "gemini-pro-orchestrator-neon", "high"); got != "" {
-		t.Fatalf("NormalizeCatalogEffort orchestrator(high)=%q, want empty", got)
+	if got := NormalizeCatalogEffort(cat, "orchestrator:gemini-4-neon", "xhigh"); got != "xhigh" {
+		t.Fatalf("NormalizeCatalogEffort orchestrator:neon(xhigh)=%q, want xhigh", got)
+	}
+	if got := NormalizeCatalogEffort(cat, "orchestrator:gemini-4-carbon", "xhigh"); got != "high" {
+		t.Fatalf("NormalizeCatalogEffort orchestrator:carbon(xhigh)=%q, want high", got)
+	}
+	if got := NormalizeCatalogEffort(cat, "orchestrator:claude-opus-5-5", "medium"); got != "medium" {
+		t.Fatalf("NormalizeCatalogEffort orchestrator:opus(medium)=%q, want medium", got)
 	}
 	if got := NormalizeCatalogEffort(cat, "gemini-3.5-flash-lite", "high"); got != "" {
 		t.Fatalf("NormalizeCatalogEffort flash-lite(high)=%q, want empty", got)
@@ -617,8 +631,12 @@ func TestModelCatalogOrchestratorsAndDynamicEfforts(t *testing.T) {
 		{"gemini-4-neon", "xhigh", "gemini-4-neon-xhigh"},
 		{"gemini-4-hydrogen-tiered", "low", "gemini-4-hydrogen-tiered-high"},
 		{"gemini-4-carbon", "xhigh", "gemini-4-carbon-high"},
+		{"orchestrator:gemini-4-carbon", "high", "gemini-pro-orchestrator"},
+		{"orchestrator:gemini-4-carbon", "low", "gemini-4-carbon-low"},
+		{"orchestrator:gemini-4-neon", "high", "gemini-pro-orchestrator-neon"},
+		{"orchestrator:gemini-4-neon", "xhigh", "gemini-4-neon-xhigh"},
+		{"orchestrator:claude-opus-5-5", "high", "claude-opus-5-5-high"},
 		{"gemini-pro-orchestrator-neon", "high", "gemini-pro-orchestrator-neon"},
-		{"gemini-pro-orchestrator-argon", "", "gemini-pro-orchestrator-argon"},
 		{"gemini-pro-orchestrator", "", "gemini-pro-orchestrator"},
 		{"gemini-3.8-flash-tiered", "high", "gemini-3.8-flash-tiered"},
 		{"gemini-3.5-flash-lite", "low", "gemini-3.5-flash-lite"},

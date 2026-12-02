@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Hanwen-Jiang/openreins/internal/scope"
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -514,6 +516,9 @@ func parseCodexConfigTomls(scopes *scope.Manager) codexLocalConfig {
 			continue
 		}
 		txt := string(raw)
+		if strings.Contains(txt, ".example") {
+			continue
+		}
 		if cfg.DefaultModel == "" {
 			if m := tomlModelRe.FindStringSubmatch(txt); len(m) == 2 {
 				cfg.DefaultModel = strings.TrimSpace(m[1])
@@ -663,31 +668,7 @@ func discoverCodexCatalog(ctx context.Context, scopes *scope.Manager, reg models
 		}
 	}
 
-	// 3. Merge live models.dev OpenAI coding/reasoning models (e.g. gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-sol, gpt-6-astra...)
-	if oai := reg["openai"]; len(oai) > 0 {
-		for id, entry := range oai {
-			low := strings.ToLower(id)
-			if !entry.Reasoning && !strings.HasPrefix(low, "gpt-6") && !strings.HasPrefix(low, "gpt-5.6") && !strings.HasPrefix(low, "codex") {
-				continue
-			}
-			if !strings.HasPrefix(low, "gpt-6") && !strings.HasPrefix(low, "gpt-5.6") && !strings.HasPrefix(low, "o3") && !strings.HasPrefix(low, "o4") && !strings.Contains(low, "codex") {
-				continue
-			}
-			effs := append([]string(nil), entry.Efforts...)
-			if len(effs) == 0 && entry.Reasoning {
-				effs = []string{"low", "medium", "high", "xhigh", "max"}
-			}
-			upsert(codexRaw{
-				id:          id,
-				label:       cleanModelLabel(id, entry.Name),
-				desc:        entry.Description,
-				releaseDate: entry.ReleaseDate,
-				efforts:     effs,
-			})
-		}
-	}
-
-	// 4. Configured default model from config.toml if not already listed
+	// 3. Configured default model from config.toml if not already listed
 	if cfg.DefaultModel != "" {
 		upsert(codexRaw{
 			id:      cfg.DefaultModel,
@@ -696,17 +677,45 @@ func discoverCodexCatalog(ctx context.Context, scopes *scope.Manager, reg models
 		})
 	}
 
-	// Fallback if machine has neither network nor caches
+	// 4. Only consult models.dev when neither local app-server nor models_cache.json nor config.toml had models
 	if len(merged) == 0 {
-		fallback := []ModelOption{
-			{ID: "gpt-6.2-astra", Label: "GPT-6.2 Astra", Category: "OpenAI Codex Models", Description: "Frontier reasoning model for coding, computer use, and professional docs", Badge: "New", Speed: 2, Quality: 5, Cost: 5, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-			{ID: "gpt-6.2-sol", Label: "GPT-6.2 Sol", Category: "OpenAI Codex Models", Description: "Efficient reasoning model for everyday agentic workflows & coding", Badge: "New", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-			{ID: "gpt-6.1-sol", Label: "GPT-6.1 Sol", Category: "OpenAI Codex Models", Description: "High-capability coding & computer use workhorse", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
-			{ID: "gpt-6-astra", Label: "GPT-6 Astra", Category: "OpenAI Codex Models", Description: "Flagship reasoning, coding & research model", Speed: 2, Quality: 5, Cost: 5, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
+		if oai := reg["openai"]; len(oai) > 0 {
+			for id, entry := range oai {
+				low := strings.ToLower(id)
+				if !entry.Reasoning && !strings.HasPrefix(low, "gpt-6") && !strings.HasPrefix(low, "gpt-5.6") && !strings.HasPrefix(low, "codex") {
+					continue
+				}
+				if !strings.HasPrefix(low, "gpt-6") && !strings.HasPrefix(low, "gpt-5.6") && !strings.HasPrefix(low, "o3") && !strings.HasPrefix(low, "o4") && !strings.Contains(low, "codex") {
+					continue
+				}
+				effs := append([]string(nil), entry.Efforts...)
+				if len(effs) == 0 && entry.Reasoning {
+					effs = []string{"low", "medium", "high", "xhigh", "max"}
+				}
+				upsert(codexRaw{
+					id:          id,
+					label:       cleanModelLabel(id, entry.Name),
+					desc:        entry.Description,
+					releaseDate: entry.ReleaseDate,
+					efforts:     effs,
+				})
+			}
 		}
-		defM := firstNonEmpty(cfg.DefaultModel, fallback[0].ID)
-		defE := firstNonEmpty(cfg.DefaultReasoningEffort, "high")
-		return fallback, defM, defE
+	}
+
+	// Fallback if machine has no cache, no CLI, and no network
+	if len(merged) == 0 {
+		return []ModelOption{{
+			ID:            "",
+			Label:         "Codex Default",
+			Category:      "OpenAI Codex Models",
+			Description:   "Uses local Codex CLI profile default",
+			Speed:         4,
+			Quality:       5,
+			Cost:          3,
+			DefaultEffort: firstNonEmpty(cfg.DefaultReasoningEffort, "high"),
+			Efforts:       []string{"low", "medium", "high", "xhigh"},
+		}}, "", firstNonEmpty(cfg.DefaultReasoningEffort, "high")
 	}
 
 	items := make([]*codexRaw, 0, len(merged))
@@ -882,7 +891,11 @@ func probeCodexAppServerModels(ctx context.Context, scopes *scope.Manager) []Mod
 
 func discoverClaudeCatalog(ctx context.Context, scopes *scope.Manager, reg modelsDevRegistry) ([]ModelOption, string, string) {
 	defaultEffort := "high"
-	var configuredIDs []string
+	type claudeAlias struct {
+		id    string
+		label string
+	}
+	var configuredAliases []claudeAlias
 	seen := map[string]bool{}
 	var options []ModelOption
 
@@ -899,7 +912,7 @@ func discoverClaudeCatalog(ctx context.Context, scopes *scope.Manager, reg model
 		}
 		seen[opt.ID] = true
 		if len(opt.Efforts) == 0 {
-			opt.Efforts = []string{"low", "medium", "high", "xhigh", "max"}
+			opt.Efforts = []string{"low", "medium", "high", "max"}
 		} else {
 			opt.Efforts = sortEffortsCanonical(opt.Efforts)
 		}
@@ -927,26 +940,32 @@ func discoverClaudeCatalog(ctx context.Context, scopes *scope.Manager, reg model
 		if json.Unmarshal(raw, &doc) != nil {
 			continue
 		}
-		if m := strings.TrimSpace(doc.Model); m != "" {
-			configuredIDs = append(configuredIDs, m)
+		base := strings.TrimRight(strings.TrimSpace(doc.Env["ANTHROPIC_BASE_URL"]), "/")
+		if strings.Contains(base, ".example") {
+			continue
 		}
-		for _, k := range []string{
-			"ANTHROPIC_MODEL",
-			"ANTHROPIC_DEFAULT_FABLE_MODEL",
-			"ANTHROPIC_DEFAULT_OPUS_MODEL",
-			"ANTHROPIC_DEFAULT_SONNET_MODEL",
-			"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+		if m := strings.TrimSpace(doc.Model); m != "" {
+			configuredAliases = append(configuredAliases, claudeAlias{id: m, label: m})
+		}
+		if m := strings.TrimSpace(doc.Env["ANTHROPIC_MODEL"]); m != "" {
+			configuredAliases = append(configuredAliases, claudeAlias{id: m, label: m})
+		}
+		for _, pair := range [][2]string{
+			{"ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"},
+			{"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"},
+			{"ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"},
+			{"ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"},
 		} {
-			if v := strings.TrimSpace(doc.Env[k]); v != "" {
-				configuredIDs = append(configuredIDs, v)
+			if v := strings.TrimSpace(doc.Env[pair[0]]); v != "" {
+				lbl := strings.TrimSpace(doc.Env[pair[1]])
+				configuredAliases = append(configuredAliases, claudeAlias{id: v, label: firstNonEmpty(lbl, v)})
 			}
 		}
 		if eff := strings.ToLower(strings.TrimSpace(doc.Env["CLAUDE_CODE_EFFORT_LEVEL"])); eff != "" {
 			defaultEffort = eff
 		}
-		base := strings.TrimRight(strings.TrimSpace(doc.Env["ANTHROPIC_BASE_URL"]), "/")
 		tok := strings.TrimSpace(doc.Env["ANTHROPIC_AUTH_TOKEN"])
-		if base != "" && !strings.Contains(base, ".example") {
+		if base != "" {
 			gateways = append(gateways, gwProbe{baseURL: base, token: tok})
 		}
 	}
@@ -960,29 +979,46 @@ func discoverClaudeCatalog(ctx context.Context, scopes *scope.Manager, reg model
 		Quality:       5,
 		Cost:          3,
 		DefaultEffort: defaultEffort,
-		Efforts:       []string{"low", "medium", "high", "xhigh", "max"},
+		Efforts:       []string{"low", "medium", "high", "max"},
 	})
 
-	for _, cid := range configuredIDs {
+	for _, ca := range configuredAliases {
 		badge := "Profile"
-		if strings.Contains(strings.ToLower(cid), "fable") {
+		low := strings.ToLower(ca.id)
+		if strings.Contains(low, "fable") {
 			badge = "New"
 		}
 		addOpt(ModelOption{
-			ID:            cid,
-			Label:         cid,
-			Category:      "Configured Profile Aliases",
+			ID:            ca.id,
+			Label:         ca.label,
+			Category:      "Configured Profile Models",
 			Description:   "Configured in host .claude/settings.json",
 			Badge:         badge,
 			Speed:         3,
 			Quality:       5,
 			Cost:          4,
 			DefaultEffort: defaultEffort,
-			Efforts:       []string{"low", "medium", "high", "xhigh", "max"},
+			Efforts:       []string{"low", "medium", "high", "max"},
 		})
 	}
 
-	// 2. Best-effort in-memory probe of configured gateway /v1/models (tokens never logged)
+	// 2. Real models recently observed in local .claude/projects sessions
+	for _, sm := range discoverClaudeSessionModels(scopes) {
+		addOpt(ModelOption{
+			ID:            sm,
+			Label:         sm,
+			Category:      "Recent Session Models",
+			Description:   "Recently used in local Claude Code session",
+			Badge:         "Session",
+			Speed:         4,
+			Quality:       5,
+			Cost:          3,
+			DefaultEffort: defaultEffort,
+			Efforts:       []string{"low", "medium", "high", "max"},
+		})
+	}
+
+	// 3. Best-effort in-memory probe of configured gateway /v1/models (tokens never logged)
 	for _, gw := range gateways {
 		for _, path := range []string{"/v1/models", "/models"} {
 			rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1024,7 +1060,7 @@ func discoverClaudeCatalog(ctx context.Context, scopes *scope.Manager, reg model
 							Speed:       4,
 							Quality:     5,
 							Cost:        3,
-							Efforts:     []string{"low", "medium", "high", "xhigh", "max"},
+							Efforts:     []string{"low", "medium", "high", "max"},
 						})
 					}
 				}
@@ -1033,58 +1069,87 @@ func discoverClaudeCatalog(ctx context.Context, scopes *scope.Manager, reg model
 		}
 	}
 
-	// 3. Merge live models.dev Anthropic models sorted newest first (fable-5-2, opus-5-5, sonnet-5-5, haiku-5-5, opus-4-8, ...)
-	if anth := reg["anthropic"]; len(anth) > 0 {
-		list := make([]modelsDevEntry, 0, len(anth))
-		for _, e := range anth {
-			list = append(list, e)
-		}
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].ReleaseDate != list[j].ReleaseDate {
-				return list[i].ReleaseDate > list[j].ReleaseDate
-			}
-			return list[i].ID < list[j].ID
-		})
-		for _, e := range list {
-			spd, qual, cost := 4, 4, 3
-			badge := ""
-			low := strings.ToLower(e.ID)
-			switch {
-			case strings.Contains(low, "fable") || strings.Contains(low, "opus"):
-				spd, qual, cost = 2, 5, 5
-				if strings.Contains(low, "fable") || strings.Contains(low, "5-5") {
-					badge = "New"
-				}
-			case strings.Contains(low, "haiku"):
-				spd, qual, cost = 5, 3, 1
-			}
-			addOpt(ModelOption{
-				ID:            e.ID,
-				Label:         cleanModelLabel(e.ID, e.Name),
-				Category:      "Anthropic Models",
-				Description:   firstNonEmpty(e.Description, "Anthropic Claude model"),
-				Badge:         badge,
-				Speed:         spd,
-				Quality:       qual,
-				Cost:          cost,
-				DefaultEffort: defaultEffort,
-				Efforts:       e.Efforts,
-			})
-		}
-	}
-
+	// 4. Only fall back to models.dev Anthropic registry when no host config/gateway/session models exist
 	if len(options) <= 1 {
-		for _, m := range []ModelOption{
-			{ID: "claude-fable-5-2", Label: "Claude Fable 5.2", Category: "Anthropic Models", Description: "Frontier Claude reasoning & long-horizon coding", Badge: "New", Speed: 2, Quality: 5, Cost: 5, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
-			{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Category: "Anthropic Models", Description: "Deep architectural reasoning & code review", Badge: "Max", Speed: 2, Quality: 5, Cost: 5, DefaultEffort: "high", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
-			{ID: "claude-sonnet-5-5", Label: "Claude Sonnet 5.5", Category: "Anthropic Models", Description: "Fast daily software engineering & agents", Speed: 4, Quality: 5, Cost: 3, DefaultEffort: "medium", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
-			{ID: "claude-haiku-5-5", Label: "Claude Haiku 5.5", Category: "Anthropic Models", Description: "Responsive low-cost edits & lookups", Speed: 5, Quality: 3, Cost: 1, DefaultEffort: "low", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
-		} {
-			addOpt(m)
+		if anth := reg["anthropic"]; len(anth) > 0 {
+			list := make([]modelsDevEntry, 0, len(anth))
+			for _, e := range anth {
+				list = append(list, e)
+			}
+			sort.Slice(list, func(i, j int) bool {
+				if list[i].ReleaseDate != list[j].ReleaseDate {
+					return list[i].ReleaseDate > list[j].ReleaseDate
+				}
+				return list[i].ID < list[j].ID
+			})
+			for _, e := range list {
+				addOpt(ModelOption{
+					ID:            e.ID,
+					Label:         cleanModelLabel(e.ID, e.Name),
+					Category:      "Anthropic Models",
+					Description:   firstNonEmpty(e.Description, "Anthropic Claude model"),
+					DefaultEffort: defaultEffort,
+					Efforts:       e.Efforts,
+				})
+			}
 		}
 	}
 
 	return options, "", defaultEffort
+}
+
+func discoverClaudeSessionModels(scopes *scope.Manager) []string {
+	if scopes == nil {
+		return nil
+	}
+	type cand struct {
+		path  string
+		mtime int64
+	}
+	var cands []cand
+	for _, root := range claudeProjectDirs(scopes) {
+		_ = filepath.WalkDir(root.dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") || strings.Contains(filepath.ToSlash(p), "/subagents/") {
+				return nil
+			}
+			if info, ierr := d.Info(); ierr == nil {
+				cands = append(cands, cand{path: p, mtime: info.ModTime().Unix()})
+			}
+			return nil
+		})
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].mtime > cands[j].mtime })
+	seen := map[string]bool{}
+	var out []string
+	limit := minInt(10, len(cands))
+	for i := 0; i < limit; i++ {
+		f, err := os.Open(cands[i].path)
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 32*1024), 4*1024*1024)
+		for sc.Scan() {
+			raw := sc.Bytes()
+			if !bytes.Contains(raw, []byte(`"model"`)) {
+				continue
+			}
+			var obj struct {
+				Message struct {
+					Model string `json:"model"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(raw, &obj) == nil {
+				m := strings.TrimSpace(obj.Message.Model)
+				if m != "" && !seen[m] {
+					seen[m] = true
+					out = append(out, m)
+				}
+			}
+		}
+		f.Close()
+	}
+	return out
 }
 
 func discoverOpenCodeCatalog(ctx context.Context, scopes *scope.Manager, reg modelsDevRegistry) ([]ModelOption, string) {
@@ -1238,6 +1303,71 @@ var (
 	dshYamlEffortRe = regexp.MustCompile(`(?m)^\s*reasoningEffort\s*:\s*["']?([A-Za-z0-9._-]+)["']?`)
 )
 
+func discoverDSHSessionModels(scopes *scope.Manager) []string {
+	if scopes == nil {
+		return nil
+	}
+	root := dshSessionsRoot(scopes)
+	if root == "" {
+		return nil
+	}
+	type cand struct {
+		path  string
+		mtime int64
+	}
+	var cands []cand
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() != "session.v4.jsonl.zstd" {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			cands = append(cands, cand{path: p, mtime: info.ModTime().Unix()})
+		}
+		return nil
+	})
+	sort.Slice(cands, func(i, j int) bool { return cands[i].mtime > cands[j].mtime })
+	seen := map[string]bool{}
+	var out []string
+	limit := minInt(10, len(cands))
+	for i := 0; i < limit; i++ {
+		f, err := os.Open(cands[i].path)
+		if err != nil {
+			continue
+		}
+		zr, zerr := zstd.NewReader(f)
+		if zerr != nil {
+			f.Close()
+			continue
+		}
+		sc := bufio.NewScanner(zr)
+		sc.Buffer(make([]byte, 32*1024), 4*1024*1024)
+		for sc.Scan() {
+			raw := sc.Bytes()
+			if !bytes.Contains(raw, []byte(`"model"`)) {
+				continue
+			}
+			var obj struct {
+				Data struct {
+					Model   string `json:"model"`
+					Message struct {
+						Model string `json:"model"`
+					} `json:"message"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(raw, &obj) == nil {
+				m := firstNonEmpty(obj.Data.Model, obj.Data.Message.Model)
+				if m != "" && !seen[m] {
+					seen[m] = true
+					out = append(out, m)
+				}
+			}
+		}
+		zr.Close()
+		f.Close()
+	}
+	return out
+}
+
 func discoverDSHCatalog(scopes *scope.Manager, reg modelsDevRegistry) ([]ModelOption, string, string) {
 	cfgModel := ""
 	cfgEffort := ""
@@ -1261,7 +1391,9 @@ func discoverDSHCatalog(scopes *scope.Manager, reg modelsDevRegistry) ([]ModelOp
 		}
 	}
 
-	defDesc := "Active Windows host DeepSeek configuration"
+	efforts := []string{"low", "medium", "high", "max"}
+	defE := firstNonEmpty(cfgEffort, "high")
+	defDesc := "Uses configured host DeepSeek Harness profile"
 	if cfgModel != "" {
 		defDesc = "Configured host default (" + cfgModel + ")"
 	}
@@ -1273,73 +1405,35 @@ func discoverDSHCatalog(scopes *scope.Manager, reg modelsDevRegistry) ([]ModelOp
 		Speed:         4,
 		Quality:       5,
 		Cost:          2,
-		DefaultEffort: cfgEffort,
-		Efforts:       []string{"low", "high", "max"},
+		DefaultEffort: defE,
+		Efforts:       efforts,
 	}}
 	seen := map[string]bool{"": true}
-	addDSH := func(id, label, desc, badge string, spd, qual, cost int, efforts []string) {
+	addDSH := func(id, desc, badge string) {
 		if id == "" || seen[id] {
 			return
 		}
 		seen[id] = true
-		effs := sortEffortsCanonical(efforts)
-		if len(effs) == 0 {
-			effs = []string{"low", "high", "max"}
-		}
-		defE := "high"
-		if cfgEffort != "" && containsString(effs, cfgEffort) {
-			defE = cfgEffort
-		} else if !containsString(effs, defE) {
-			defE = effs[len(effs)-1]
-		}
 		options = append(options, ModelOption{
 			ID:            id,
-			Label:         label,
+			Label:         id,
 			Category:      "DeepSeek Harness Models",
 			Description:   desc,
 			Badge:         badge,
-			Speed:         spd,
-			Quality:       qual,
-			Cost:          cost,
+			Speed:         4,
+			Quality:       5,
+			Cost:          2,
 			DefaultEffort: defE,
-			Efforts:       effs,
+			Efforts:       efforts,
 		})
-	}
-
-	if ds := reg["deepseek"]; len(ds) > 0 {
-		list := make([]modelsDevEntry, 0, len(ds))
-		for _, e := range ds {
-			list = append(list, e)
-		}
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].ID == "deepseek-v4-pro" {
-				return true
-			}
-			if list[j].ID == "deepseek-v4-pro" {
-				return false
-			}
-			return list[i].ReleaseDate > list[j].ReleaseDate
-		})
-		for _, e := range list {
-			badge := ""
-			spd, qual, cost := 4, 4, 2
-			if strings.Contains(e.ID, "pro") {
-				badge = "Flagship"
-				spd, qual, cost = 3, 5, 3
-			} else if strings.Contains(e.ID, "flash") {
-				spd, qual, cost = 5, 4, 1
-			}
-			if e.ID == cfgModel && badge == "" {
-				badge = "Configured"
-			}
-			addDSH(e.ID, cleanModelLabel(e.ID, e.Name), firstNonEmpty(e.Description, "DeepSeek reasoning & coding model"), badge, spd, qual, cost, e.Efforts)
-		}
 	}
 	if cfgModel != "" {
-		addDSH(cfgModel, cfgModel, "Configured in host .dsh profile", "Configured", 4, 5, 2, []string{"low", "high", "max"})
+		addDSH(cfgModel, "Configured in host .dsh profile", "Configured")
 	}
-	addDSH("deepseek-v4-pro", "DeepSeek V4 Pro", "Flagship DeepSeek model for coding & reasoning", "Flagship", 3, 5, 3, []string{"high", "max"})
-	addDSH("deepseek-v4-flash", "DeepSeek V4 Flash", "Fast DeepSeek coding & visual reasoning", "", 5, 4, 1, []string{"low", "high", "max"})
+	for _, sm := range discoverDSHSessionModels(scopes) {
+		addDSH(sm, "Discovered in local DSH session", "Session")
+	}
+	_ = reg
 	return options, "", cfgEffort
 }
 
@@ -1374,38 +1468,110 @@ func discoverCodeBuddyCatalog(scopes *scope.Manager, reg modelsDevRegistry) ([]M
 		Cost:        2,
 	}}
 	seen := map[string]bool{"": true}
-	addCB := func(id, label, desc, badge string) {
-		if id == "" || seen[id] {
+	addCB := func(opt ModelOption) {
+		if opt.ID == "" || seen[opt.ID] {
 			return
 		}
-		seen[id] = true
-		options = append(options, ModelOption{
-			ID:          id,
-			Label:       label,
-			Category:    "WorkBuddy Models",
-			Description: desc,
-			Badge:       badge,
+		seen[opt.ID] = true
+		options = append(options, opt)
+	}
+	if cfgModel != "" {
+		addCB(ModelOption{
+			ID:          cfgModel,
+			Label:       cfgModel,
+			Category:    "Configured Profile Models",
+			Description: "Configured in host .codebuddy/settings.json",
+			Badge:       "Configured",
 			Speed:       4,
 			Quality:     4,
 			Cost:        2,
 		})
 	}
-	if cfgModel != "" {
-		addCB(cfgModel, cfgModel, "Configured in host .codebuddy/settings.json", "Configured")
-	}
-	for _, id := range []string{"deepseek-v4-pro", "deepseek-v4-flash", "claude-sonnet-5-5", "gpt-6.2-sol"} {
-		lbl, desc := id, "WorkBuddy compatible model"
-		for _, pm := range reg {
-			if e, ok := pm[id]; ok {
-				lbl = cleanModelLabel(id, e.Name)
-				if e.Description != "" {
-					desc = e.Description
-				}
-				break
-			}
+
+	// Parse official @tencent-ai/codebuddy-code product.json if installed on host
+	var productCandidates []string
+	if scopes != nil {
+		if b := findExec(scopes.WSLHome, "codebuddy"); b != "" {
+			productCandidates = append(productCandidates,
+				filepath.Join(filepath.Dir(filepath.Dir(b)), "lib", "node_modules", "@tencent-ai", "codebuddy-code", "product.json"),
+				filepath.Join(filepath.Dir(b), "node_modules", "@tencent-ai", "codebuddy-code", "product.json"),
+			)
 		}
-		addCB(id, lbl, desc, "")
+		if scopes.HasScope("windows") {
+			if wb := whereWindows(context.Background(), "codebuddy.cmd"); wb != "" {
+				hostDir := filepath.Dir(scopes.WinPathToHostFS(wb))
+				productCandidates = append(productCandidates, filepath.Join(hostDir, "node_modules", "@tencent-ai", "codebuddy-code", "product.json"))
+			}
+			productCandidates = append(productCandidates, scopes.WinPathToHostFS(`D:\cli\npm-global\node_modules\@tencent-ai\codebuddy-code\product.json`))
+		}
 	}
+	for _, h := range hostProfileHomes(scopes) {
+		productCandidates = append(productCandidates,
+			filepath.Join(h, "AppData", "Roaming", "npm", "node_modules", "@tencent-ai", "codebuddy-code", "product.json"),
+			filepath.Join(h, ".npm-global", "lib", "node_modules", "@tencent-ai", "codebuddy-code", "product.json"),
+		)
+	}
+	for _, p := range productCandidates {
+		if p == "" {
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var prod struct {
+			Models []struct {
+				ID                string `json:"id"`
+				Name              string `json:"name"`
+				DescriptionEn     string `json:"descriptionEn"`
+				DescriptionZh     string `json:"descriptionZh"`
+				SupportsReasoning bool   `json:"supportsReasoning"`
+				SupportsToolCall  bool   `json:"supportsToolCall"`
+				Reasoning         *struct {
+					Effort string `json:"effort"`
+				} `json:"reasoning"`
+			} `json:"models"`
+		}
+		if json.Unmarshal(raw, &prod) != nil || len(prod.Models) == 0 {
+			continue
+		}
+		for _, m := range prod.Models {
+			id := strings.TrimSpace(m.ID)
+			low := strings.ToLower(id)
+			if id == "" || strings.Contains(low, "image") || strings.Contains(low, "video") {
+				continue
+			}
+			var effs []string
+			defEff := ""
+			if m.Reasoning != nil || m.SupportsReasoning {
+				effs = []string{"low", "medium", "high"}
+				if m.Reasoning != nil && m.Reasoning.Effort != "" {
+					defEff = strings.ToLower(strings.TrimSpace(m.Reasoning.Effort))
+				}
+				if defEff == "" {
+					defEff = "high"
+				}
+			}
+			badge := ""
+			if id == cfgModel {
+				badge = "Configured"
+			}
+			addCB(ModelOption{
+				ID:            id,
+				Label:         firstNonEmpty(m.Name, id),
+				Category:      "WorkBuddy Installed Models",
+				Description:   firstNonEmpty(m.DescriptionZh, m.DescriptionEn, "WorkBuddy product model"),
+				Badge:         badge,
+				Speed:         4,
+				Quality:       4,
+				Cost:          2,
+				DefaultEffort: defEff,
+				Efforts:       effs,
+			})
+		}
+		break
+	}
+	_ = reg
 	return options, ""
 }
 

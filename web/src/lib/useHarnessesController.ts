@@ -94,11 +94,14 @@ export function useHarnessesController(
   const transcriptReqSeq = useRef(0);
 
   const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
+  const selectedSessionRef = useRef<SessionSummary | null>(null);
+  selectedSessionRef.current = selectedSession;
   const [selectedRunId, setSelectedRunId] = useState<string>("");
   const selectedRunIdRef = useRef("");
   selectedRunIdRef.current = selectedRunId;
   const runsRef = useRef<Record<string, ActiveRun>>({});
   runsRef.current = runs;
+  const [settledRuns, setSettledRuns] = useState<Record<string, boolean>>({});
   const [transcript, setTranscript] = useState<TranscriptEvent[]>([]);
 
   const [harness, setHarness] = useState("antigravity");
@@ -179,6 +182,7 @@ export function useHarnessesController(
     setSelectedRunId("");
     setTranscript([]);
     setRuns({});
+    setSettledRuns({});
     loadAll(false);
     if (!rpc) return;
     const timer = window.setInterval(() => {
@@ -192,11 +196,9 @@ export function useHarnessesController(
     return rpc.onNotification((n) => {
       if (n.method === "harness.event") {
         const ev = n.params as LiveHarnessEvent;
-        if (ev.status === "completed") {
-          void refreshQuotas(true, ev.harness, ev.session_id);
-        }
         const curSelId = selectedRunIdRef.current;
         const curSelRun = curSelId ? runsRef.current[curSelId] : undefined;
+        const curSelSess = selectedSessionRef.current;
         setRuns((prev) => {
           const cur = prev[ev.run_id] || {
             run_id: ev.run_id,
@@ -226,6 +228,25 @@ export function useHarnessesController(
             },
           };
         });
+
+        // Auto-bind session_id when a new thread receives its persistent session ID
+        if (ev.session_id && ev.run_id === curSelId && (!curSelSess || !curSelSess.id)) {
+          const firstPrompt = runsRef.current[ev.run_id]?.events.find((x) => x.kind === "user")?.content || "";
+          const bound: SessionSummary = {
+            id: ev.session_id,
+            harness: ev.harness,
+            scope: ev.scope,
+            title: firstPrompt ? firstPrompt.slice(0, 64) : `${ev.harness} · ${ev.session_id.slice(0, 8)}`,
+            updated_at: Math.floor(Date.now() / 1000),
+            status: ev.status === "running" || ev.status === "waiting_approval" ? "running" : "idle",
+          };
+          setSelectedSession(bound);
+          setSessions((prev) => {
+            if (prev.some((s) => s.harness === bound.harness && s.id === bound.id)) return prev;
+            return [bound, ...prev];
+          });
+        }
+
         if (
           ev.pipeline_role === "reviewer" &&
           ev.run_id !== curSelId &&
@@ -234,6 +255,60 @@ export function useHarnessesController(
             (ev.origin_session_id && curSelRun.session_id === ev.origin_session_id))
         ) {
           setSelectedRunId(ev.run_id);
+        }
+
+        if (ev.status === "completed" || ev.status === "error" || ev.status === "cancelled") {
+          if (ev.status === "completed") {
+            void refreshQuotas(true, ev.harness, ev.session_id);
+          }
+          rpc
+            .call<{ sessions: SessionSummary[] }>("harness.sessions", { limit: 120 })
+            .then((sRes) => {
+              const list = sRes.sessions || [];
+              setSessions(list);
+              const targetSess = selectedSessionRef.current;
+              const sid = ev.session_id || targetSess?.id;
+              if (sid) {
+                const updated = list.find((s) => s.harness === ev.harness && s.id === sid);
+                if (updated && targetSess?.harness === updated.harness && targetSess?.id === updated.id) {
+                  setSelectedSession(updated);
+                }
+              }
+            })
+            .catch(() => {});
+
+          const viewingRunOrSess =
+            ev.run_id === selectedRunIdRef.current ||
+            (ev.session_id &&
+              selectedSessionRef.current?.harness === ev.harness &&
+              selectedSessionRef.current?.id === ev.session_id);
+          if (ev.session_id && viewingRunOrSess) {
+            const seq = ++transcriptReqSeq.current;
+            rpc
+              .call<{
+                events: TranscriptEvent[];
+                total?: number;
+                has_more?: boolean;
+                next_before?: number;
+              }>("harness.transcript", {
+                harness: ev.harness,
+                scope: ev.scope,
+                session_id: ev.session_id,
+                limit: 220,
+              })
+              .then((res) => {
+                if (seq !== transcriptReqSeq.current) return;
+                const evs = res.events || [];
+                if (evs.length > 0) {
+                  setTranscript(evs);
+                  setTranscriptHasMore(Boolean(res.has_more));
+                  setTranscriptTotal(res.total ?? evs.length);
+                  setTranscriptNextBefore(res.next_before ?? 0);
+                  setSettledRuns((prev) => ({ ...prev, [ev.run_id]: true }));
+                }
+              })
+              .catch(() => {});
+          }
         }
       }
     });
@@ -262,7 +337,15 @@ export function useHarnessesController(
   const openSession = async (s: SessionSummary) => {
     if (!rpc) return;
     const seq = ++transcriptReqSeq.current;
-    setSelectedRunId("");
+    const liveMatch = Object.values(runsRef.current)
+      .filter(
+        (r) =>
+          r.harness === s.harness &&
+          r.session_id === s.id &&
+          (r.status === "running" || r.status === "waiting_approval")
+      )
+      .sort((a, b) => (b.started_at || 0) - (a.started_at || 0))[0];
+    setSelectedRunId(liveMatch ? liveMatch.run_id : "");
     setSelectedSession(s);
     changeHarness(s.harness);
     if (s.scope) setScope(s.scope);
@@ -379,6 +462,25 @@ export function useHarnessesController(
 
   const activeRun = selectedRunId ? runs[selectedRunId] || null : null;
 
+  const activateRun = (run: ActiveRun) => {
+    setRuns((prev) => ({ ...prev, [run.run_id]: run }));
+    setSettledRuns((prev) => {
+      if (!prev[run.run_id]) return prev;
+      const next = { ...prev };
+      delete next[run.run_id];
+      return next;
+    });
+    setSelectedRunId(run.run_id);
+    const curSess = selectedSessionRef.current;
+    if (curSess && (curSess.harness !== run.harness || (run.session_id && curSess.id !== run.session_id))) {
+      setSelectedSession(null);
+      setTranscript([]);
+      setTranscriptHasMore(false);
+      setTranscriptTotal(0);
+      setTranscriptNextBefore(0);
+    }
+  };
+
   const submitComposerRun = async (payload: {
     prompt: string;
     model: string;
@@ -415,9 +517,7 @@ export function useHarnessesController(
           rel_path: a.rel_path,
         })),
       });
-      setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
-      setSelectedRunId(res.run.run_id);
-      setSelectedSession(null);
+      activateRun(res.run);
     } catch (ex: any) {
       setErr(ex.message || "Failed to launch harness run");
     } finally {
@@ -448,9 +548,7 @@ export function useHarnessesController(
         origin_session_id: srcSessionID,
         origin_scope: srcScope,
       });
-      setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
-      setSelectedRunId(res.run.run_id);
-      setSelectedSession(null);
+      activateRun(res.run);
     } catch (ex: any) {
       setErr(ex.message || "Failed to trigger cross-harness review");
     }
@@ -468,9 +566,7 @@ export function useHarnessesController(
         root_id: activeRun.root_id || rootId,
         extra_note: extraNote,
       });
-      setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
-      setSelectedRunId(res.run.run_id);
-      setSelectedSession(null);
+      activateRun(res.run);
     } catch (ex: any) {
       setErr(ex.message || "Failed to send review feedback for fixing");
     }
@@ -520,7 +616,22 @@ export function useHarnessesController(
     setSelectedSession(null);
   };
 
-  const displayedEvents = activeRun ? activeRun.events : transcript;
+  const displayedEvents = useMemo(() => {
+    if (!activeRun) return transcript;
+    if (settledRuns[activeRun.run_id] && transcript.length > 0) return transcript;
+    if (transcript.length === 0) return activeRun.events;
+    if (activeRun.events.length === 0) return transcript;
+    const firstLiveUser = activeRun.events[0]?.kind === "user" ? activeRun.events[0].content?.trim() : "";
+    if (firstLiveUser) {
+      const searchStart = Math.max(0, transcript.length - 8);
+      for (let i = transcript.length - 1; i >= searchStart; i--) {
+        if (transcript[i]?.kind === "user" && transcript[i]?.content?.trim() === firstLiveUser) {
+          return [...transcript.slice(0, i), ...activeRun.events];
+        }
+      }
+    }
+    return [...transcript, ...activeRun.events];
+  }, [activeRun, settledRuns, transcript]);
   const isActiveRunning = activeRun
     ? activeRun.status === "running" || activeRun.status === "waiting_approval"
     : false;

@@ -144,28 +144,9 @@ function isOrchestratorModel(m: ModelOption): boolean {
 
 function effortCapabilitySummary(m: ModelOption): string {
   const effs = m.efforts ?? [];
-  if (isOrchestratorModel(m)) return "Auto 2-Phase";
-  if (effs.length === 0) return "Fixed tier";
+  if (effs.length === 0) return "Fixed";
   if (effs.length === 1) return formatEffort(effs[0]);
-  return `${formatEffort(effs[0], true)}–${formatEffort(effs[effs.length - 1], true)} (${effs.length})`;
-}
-
-function StrengthMeter({ label, level }: { label: string; level: number }) {
-  const clamped = Math.max(0, Math.min(5, Math.round(level)));
-  return (
-    <span
-      className="hmp-meter"
-      aria-label={`${label} ${clamped} of 5`}
-      title={`${label}: ${clamped}/5`}
-    >
-      <span className="hmp-meter-lbl">{label}</span>
-      <span className="hmp-meter-bars">
-        {[1, 2, 3, 4, 5].map((i) => (
-          <span key={i} className={`hmp-bar ${i <= clamped ? "on" : ""}`} />
-        ))}
-      </span>
-    </span>
-  );
+  return `${formatEffort(effs[0], true)}–${formatEffort(effs[effs.length - 1], true)}`;
 }
 
 export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
@@ -364,7 +345,7 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
             )}
           </div>
 
-          <div className="hmp-list">
+          <div className={`hmp-list ${!trimmedQuery && flatModels.length >= 5 ? "fixed-h" : ""}`}>
             {showCustomUseRow && (
               <button
                 type="button"
@@ -413,86 +394,86 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
                   >
                     <div className="hmp-row-top">
                       <div className="hmp-row-title-wrap">
+                        <span className="hmp-row-ico">
+                          {mIsOrch ? <Layers size={13} /> : <Sparkles size={13} />}
+                        </span>
                         <span className="hmp-row-title">{m.label || m.id || "Default"}</span>
-                        {m.badge && (
-                          <span className={`hmp-badge ${mIsOrch ? "orch" : ""}`}>
-                            {m.badge}
-                          </span>
-                        )}
                         {mIsOrch && m.thinking_model && (
                           <span className="hmp-think-pill">
                             <Brain size={10} />
                             <span>{m.thinking_model}</span>
                           </span>
                         )}
+                        {m.badge && (
+                          <span className={`hmp-badge ${mIsOrch ? "orch" : ""}`}>
+                            {m.badge}
+                          </span>
+                        )}
                       </div>
                       <div className="hmp-row-right">
                         <span className="hmp-cap">{capText}</span>
-                        {active && <Check size={13} className="hmp-check" />}
+                        {active && <Check size={14} className="hmp-check" />}
                       </div>
                     </div>
 
-                    <div className="hmp-row-bottom">
-                      <span className="hmp-desc">{meta.desc}</span>
-                      <span className="hmp-meters">
-                        <StrengthMeter label="Spd" level={meta.speed} />
-                        <StrengthMeter label="Qual" level={meta.quality} />
-                        <StrengthMeter label="Cost" level={meta.cost} />
-                      </span>
-                    </div>
+                    {meta.desc && (
+                      <div className="hmp-row-bottom">
+                        <span className="hmp-desc">{meta.desc}</span>
+                      </div>
+                    )}
                   </button>
                 </React.Fragment>
               );
             })}
           </div>
 
-          {/* Sticky Dynamic Effort Footer — strictly adapts per model! */}
+          {/* Stationary Fixed-Height Thinking Effort Footer — zero height jump on hover */}
           <div className="hmp-footer">
-            {inspectEfforts.length > 0 ? (
-              <div className="hmp-footer-efforts">
-                <div className="hmp-footer-head">
-                  <span className="hmp-footer-lbl">
-                    <Zap size={11} />
-                    <span>Thinking Effort</span>
-                  </span>
-                  <span className="hmp-footer-sub">
-                    {inspectModel?.label} · {inspectEfforts.length} tiers
+            <div key={inspectModel?.id || "__none__"} className="hmp-footer-inner">
+              {inspectEfforts.length > 0 ? (
+                <div className="hmp-footer-efforts">
+                  <div className="hmp-footer-head">
+                    <span className="hmp-footer-lbl">
+                      <Zap size={11} />
+                      <span>Thinking Effort</span>
+                    </span>
+                    <span className="hmp-footer-sub">
+                      {inspectModel?.label}
+                    </span>
+                  </div>
+                  <div className="hmp-seg-ctrl" role="radiogroup" aria-label="Thinking effort">
+                    {inspectEfforts.map((eff) => {
+                      const isOn = eff === inspectEffort;
+                      return (
+                        <button
+                          type="button"
+                          key={eff}
+                          role="radio"
+                          aria-checked={isOn}
+                          className={`hmp-eff-btn ${isOn ? "active" : ""}`}
+                          onClick={() => {
+                            if (inspectModel && inspectModel.id !== selectedModel.id) {
+                              onChangeModel(inspectModel.id, eff);
+                            } else {
+                              onChangeEffort(eff);
+                            }
+                          }}
+                        >
+                          {formatEffort(eff, inspectEfforts.length > 4)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="hmp-footer-fixed">
+                  <Brain size={13} />
+                  <span>
+                    Fixed reasoning profile — no selectable effort tiers
                   </span>
                 </div>
-                <div className="hmp-seg-ctrl" role="radiogroup" aria-label="Thinking effort">
-                  {inspectEfforts.map((eff) => {
-                    const isOn = eff === inspectEffort;
-                    return (
-                      <button
-                        type="button"
-                        key={eff}
-                        role="radio"
-                        aria-checked={isOn}
-                        className={`hmp-eff-btn ${isOn ? "active" : ""}`}
-                        onClick={() => {
-                          if (inspectModel && inspectModel.id !== selectedModel.id) {
-                            onChangeModel(inspectModel.id, eff);
-                          } else {
-                            onChangeEffort(eff);
-                          }
-                        }}
-                      >
-                        {formatEffort(eff, inspectEfforts.length > 4)}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : (
-              <div className="hmp-footer-fixed">
-                <Brain size={12} />
-                <span>
-                  {inspectModel && isOrchestratorModel(inspectModel)
-                    ? `${inspectModel.thinking_model || "Planner"} auto-manages planning depth (2-phase)`
-                    : "Fixed reasoning profile — no selectable effort tiers"}
-                </span>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </FloatingPopover>
       )}
@@ -664,10 +645,16 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           flex: 1;
           min-width: 0;
           border: none;
+          outline: none;
+          box-shadow: none;
           background: transparent;
           color: var(--text);
-          font-size: 12px;
+          font-size: 12.5px;
           padding: 2px 0;
+        }
+        .hmp-search-input:focus {
+          outline: none;
+          box-shadow: none;
         }
         .hmp-search-input::placeholder {
           color: var(--muted);
@@ -718,6 +705,10 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           display: flex;
           flex-direction: column;
           gap: 2px;
+        }
+        .hmp-list.fixed-h {
+          height: min(300px, 46vh);
+          max-height: min(300px, 46vh);
         }
         .hmp-cat-header {
           padding: 6px 8px 3px;
@@ -812,11 +803,16 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           color: var(--accent);
           flex-shrink: 0;
         }
+        .hmp-row-ico {
+          color: var(--muted);
+          flex-shrink: 0;
+        }
         .hmp-row-bottom {
           display: flex;
           align-items: center;
           justify-content: space-between;
           gap: 10px;
+          padding-left: 18px;
         }
         .hmp-desc {
           font-size: 11px;
@@ -826,53 +822,29 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
           white-space: nowrap;
           min-width: 0;
         }
-        .hmp-meters {
-          display: inline-flex;
-          align-items: center;
-          gap: 7px;
-          flex-shrink: 0;
-          opacity: 0.78;
-        }
-        .hmp-row:hover .hmp-meters,
-        .hmp-row.active .hmp-meters {
-          opacity: 1;
-        }
-        .hmp-meter {
-          display: inline-flex;
-          align-items: center;
-          gap: 3px;
-        }
-        .hmp-meter-lbl {
-          font-size: 9.5px;
-          color: var(--muted);
-        }
-        .hmp-meter-bars {
-          display: inline-flex;
-          gap: 1.5px;
-          align-items: center;
-        }
-        .hmp-bar {
-          width: 3px;
-          height: 7px;
-          border-radius: 1.5px;
-          background: var(--line-strong);
-        }
-        .hmp-bar.on {
-          background: var(--text-2);
-        }
-        .hmp-row.active .hmp-bar.on {
-          background: var(--accent);
-        }
         .hmp-footer {
+          height: 62px;
+          box-sizing: border-box;
           border-top: 1px solid var(--line);
           background: var(--surface-2);
           padding: 8px 10px;
           flex-shrink: 0;
+          overflow: hidden;
+          display: flex;
+          flex-direction: column;
+          justify-content: center;
+        }
+        .hmp-footer-inner {
+          animation: hmp-fade 160ms cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        @keyframes hmp-fade {
+          from { opacity: 0; transform: translateY(2px); }
+          to { opacity: 1; transform: translateY(0); }
         }
         .hmp-footer-efforts {
           display: flex;
           flex-direction: column;
-          gap: 6px;
+          gap: 5px;
         }
         .hmp-footer-head {
           display: flex;
@@ -898,8 +870,8 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
         .hmp-seg-ctrl {
           display: flex;
           align-items: center;
-          gap: 3px;
-          padding: 3px;
+          gap: 2px;
+          padding: 2px;
           border-radius: 9px;
           background: var(--surface);
           border: 1px solid var(--line);
@@ -907,26 +879,27 @@ export const HarnessModelPicker: React.FC<HarnessModelPickerProps> = ({
         .hmp-eff-btn {
           flex: 1;
           min-width: 0;
-          height: 25px;
+          height: 23px;
           padding: 0 6px;
           border-radius: 6px;
           border: none;
           background: transparent;
           color: var(--text-2);
-          font-size: 11.5px;
+          font-size: 11px;
           font-weight: 500;
           cursor: pointer;
           white-space: nowrap;
-          transition: background 120ms ease, color 120ms ease;
+          transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
         }
         .hmp-eff-btn:hover {
           color: var(--text);
-          background: var(--surface-2);
+          background: var(--surface-hover);
         }
         .hmp-eff-btn.active {
           background: var(--accent);
           color: var(--accent-text);
           font-weight: 600;
+          box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
         }
         .hmp-footer-fixed {
           display: flex;

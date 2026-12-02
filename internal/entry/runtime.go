@@ -25,6 +25,17 @@ type pendingChatQuestion struct {
 	CardMsgID  string
 }
 
+type reviewRecord struct {
+	ReviewRunID     string
+	ReviewerHarness string
+	WriterHarness   string
+	WriterSessionID string
+	WriterScope     string
+	RootID          string
+	SubPath         string
+	ReviewText      string
+}
+
 // HostEntryController manages host-side entry dispatch, HITL Feishu callbacks, and opt-in Feishu WS loops.
 type HostEntryController struct {
 	harnessMgr *harness.Manager
@@ -38,6 +49,9 @@ type HostEntryController struct {
 
 	qMu           sync.Mutex
 	chatQuestions map[string]pendingChatQuestion
+
+	revMu   sync.Mutex
+	reviews map[string]reviewRecord
 }
 
 func NewHostEntryController(hm *harness.Manager, sessionStorePath string) *HostEntryController {
@@ -47,6 +61,7 @@ func NewHostEntryController(hm *harness.Manager, sessionStorePath string) *HostE
 		wsLoops:       make(map[string]context.CancelFunc),
 		seenIDs:       make(map[string]time.Time),
 		chatQuestions: make(map[string]pendingChatQuestion),
+		reviews:       make(map[string]reviewRecord),
 	}
 }
 
@@ -477,6 +492,91 @@ func (c *HostEntryController) handleFeishuWSPayload(
 				"toast": map[string]any{"type": "info", "content": toastMsg},
 				"card":  map[string]any{"type": "raw", "data": card},
 			})
+
+		case "reins_toggle_autoreview":
+			if chatID != "" {
+				c.sessions.UpdatePrefs(chatID, func(p *feishu.ChatPrefs) {
+					p.AutoReview = !p.AutoReview
+				})
+			}
+			prefs := c.sessions.GetPrefs(chatID)
+			card := c.buildAutoReviewCard(chatID, firstString(prefs.Harness, defaultHarness), prefs.AutoReview, prefs.ReviewerHarness)
+			stateWord := "关闭"
+			if prefs.AutoReview {
+				stateWord = "开启"
+			}
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "success", "content": "Auto-Review 已" + stateWord},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
+
+		case "reins_trigger_review":
+			srcH, _ := val["source_harness"].(string)
+			srcSID, _ := val["source_session_id"].(string)
+			srcSc, _ := val["source_scope"].(string)
+			rID, _ := val["root_id"].(string)
+			revH, _ := val["reviewer_harness"].(string)
+			if revH == "" {
+				revH = harness.DefaultReviewerFor(srcH)
+			}
+			go c.triggerReviewAsync(client, chatID, rID, defaultScope, livingDoc, srcH, srcSID, srcSc, revH)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": fmt.Sprintf("正在交由 %s 进行只读 Review…", revH)},
+			})
+
+		case "reins_apply_review_fix":
+			revRunID, _ := val["review_run_id"].(string)
+			c.revMu.Lock()
+			rec, ok := c.reviews[revRunID]
+			c.revMu.Unlock()
+			if !ok {
+				if rr, rok := c.harnessMgr.GetRun(revRunID); rok {
+					rec = reviewRecord{
+						ReviewRunID:     revRunID,
+						ReviewerHarness: rr.Harness,
+						WriterHarness:   rr.OriginHarness,
+						WriterSessionID: rr.OriginSessionID,
+						WriterScope:     rr.OriginScope,
+						RootID:          rr.RootID,
+						SubPath:         rr.SubPath,
+					}
+					ok = true
+				}
+			}
+			if !ok || rec.WriterHarness == "" {
+				return json.Marshal(map[string]any{
+					"toast": map[string]any{"type": "warning", "content": "未找到对应的原写作会话，请手动回复调整"},
+				})
+			}
+			go c.applyReviewFixAsync(client, chatID, defaultScope, livingDoc, rec)
+			card := feishu.BuildCardV2(
+				"已派发修复 · "+rec.WriterHarness,
+				fmt.Sprintf("Review #%s -> Session #%s", truncateID(revRunID), truncateID(rec.WriterSessionID)),
+				fmt.Sprintf("已将 `%s` 的 Review 意见回传给 **`%s`** 开始修复，稍后推送修复结果卡片。", rec.ReviewerHarness, rec.WriterHarness),
+				"OpenReins Pipeline",
+				"blue",
+				nil,
+			)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "success", "content": "已交由 " + rec.WriterHarness + " 修复"},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
+
+		case "reins_dismiss_review":
+			revRunID, _ := val["review_run_id"].(string)
+			c.harnessMgr.DismissReview(revRunID)
+			card := feishu.BuildCardV2(
+				"Review 已通过 / 忽略",
+				"Run #"+truncateID(revRunID),
+				"已确认结束本次 Review 流程，未触发额外修改。",
+				"OpenReins Pipeline",
+				"neutral",
+				nil,
+			)
+			return json.Marshal(map[string]any{
+				"toast": map[string]any{"type": "info", "content": "已忽略本次 Review 建议"},
+				"card":  map[string]any{"type": "raw", "data": card},
+			})
 		}
 
 		if aid, _ := val["approval_id"].(string); aid != "" {
@@ -780,6 +880,68 @@ func (c *HostEntryController) processFeishuMessage(
 		replyAndLog(feishu.BuildCardV2("Permission Mode Updated", effHarness, fmt.Sprintf("Execution mode for this chat set to **`%s`**.", disp), "OpenReins", "green", nil))
 		return
 
+	case "autoreview":
+		arg := strings.ToLower(strings.TrimSpace(plan.TargetHarness))
+		if arg == "on" || arg == "true" || arg == "enable" {
+			c.sessions.UpdatePrefs(msg.ChatID, func(p *feishu.ChatPrefs) { p.AutoReview = true })
+		} else if arg == "off" || arg == "false" || arg == "disable" {
+			c.sessions.UpdatePrefs(msg.ChatID, func(p *feishu.ChatPrefs) { p.AutoReview = false })
+		} else if arg == "reset" {
+			c.sessions.UpdatePrefs(msg.ChatID, func(p *feishu.ChatPrefs) { p.AutoReview = false; p.ReviewerHarness = "" })
+		} else if arg != "" {
+			norm := normalizeHarnessInput(arg)
+			c.sessions.UpdatePrefs(msg.ChatID, func(p *feishu.ChatPrefs) {
+				p.AutoReview = true
+				p.ReviewerHarness = norm
+			})
+		}
+		updated := c.sessions.GetPrefs(msg.ChatID)
+		replyAndLog(c.buildAutoReviewCard(msg.ChatID, effHarness, updated.AutoReview, updated.ReviewerHarness))
+		return
+
+	case "review_last":
+		src := quotedPtr
+		if src == nil {
+			if last, ok := c.sessions.LastSession(msg.ChatID); ok {
+				src = &last
+			}
+		}
+		if src == nil || src.SessionID == "" {
+			replyAndLog(feishu.BuildCardV2("No Session to Review", effHarness, "请先运行一个会话或引用回复某张结果卡片后再发送 `审阅` / `/reins review`。", "", "orange", nil))
+			return
+		}
+		revH := firstString(plan.TargetHarness, prefs.ReviewerHarness, harness.DefaultReviewerFor(src.Harness))
+		run, err := c.harnessMgr.Handoff(ctx, harness.HandoffRequest{
+			SourceHarness:   src.Harness,
+			SourceSessionID: src.SessionID,
+			SourceScope:     src.Scope,
+			TargetHarness:   revH,
+			TargetScope:     defaultScope,
+			RootID:          firstString(src.RootID, effRoot),
+			SubPath:         effSubPath,
+			Mode:            "review",
+			OriginHarness:   src.Harness,
+			OriginSessionID: src.SessionID,
+			OriginScope:     src.Scope,
+		})
+		if err != nil {
+			replyAndLog(feishu.BuildCardV2("Review Launch Failed", revH, err.Error(), "", "red", nil))
+			return
+		}
+		ackCard := feishu.BuildCardV2(
+			"Reviewing · "+revH,
+			fmt.Sprintf("Inspecting %s #%s (Read-Only)", src.Harness, truncateID(src.SessionID)),
+			"_正在分析改动与 Git Diff，完成后推送 Review 卡片（含一键修复按钮）…_",
+			"OpenReins Pipeline",
+			"blue",
+			nil,
+		)
+		replyMID := replyAndLog(ackCard)
+		binding := feishu.SessionBinding{Harness: run.Harness, Scope: run.Scope, SessionID: run.SessionID, RootID: effRoot}
+		c.sessions.Bind(binding, []string{msg.MessageID, replyMID}, msg.ThreadID, msg.RootID, msg.ChatID)
+		go c.watchRunToFeishu(client, binding, msg.ChatID, replyMID, msg.ThreadID, msg.RootID, livingDoc, "Code Review", run)
+		return
+
 	case "sessions":
 		items, _ := c.harnessMgr.ListSessions(ctx, plan.Harness, 40)
 		projAbs := c.absPathForProject(effRoot, effSubPath)
@@ -913,17 +1075,21 @@ func (c *HostEntryController) processFeishuMessage(
 			// Do not leak another harness's per-chat model override into a one-off @harness or /harness call.
 			runModel = ""
 		}
+		autoRev := plan.AutoReview || prefs.AutoReview
+		revHarness := firstString(plan.ReviewerHarness, prefs.ReviewerHarness)
 		run, err := c.harnessMgr.StartRun(ctx, harness.RunRequest{
-			Harness:        hName,
-			Scope:          scName,
-			RootID:         effRoot,
-			SubPath:        effSubPath,
-			SessionID:      sid,
-			Prompt:         plan.Instruction,
-			Model:          runModel,
-			Effort:         effEffort,
-			PermissionMode: effPerm,
-			Attachments:    atts,
+			Harness:         hName,
+			Scope:           scName,
+			RootID:          effRoot,
+			SubPath:         effSubPath,
+			SessionID:       sid,
+			Prompt:          plan.Instruction,
+			Model:           runModel,
+			Effort:          effEffort,
+			PermissionMode:  effPerm,
+			Attachments:     atts,
+			AutoReview:      autoRev,
+			ReviewerHarness: revHarness,
 		})
 		if err != nil {
 			replyAndLog(feishu.BuildCardV2("Run Failed", hName, err.Error(), "", "red", nil))
@@ -936,8 +1102,14 @@ func (c *HostEntryController) processFeishuMessage(
 		if runModel != "" {
 			sub += " · " + runModel
 		}
+		if run.AutoReview {
+			sub += fmt.Sprintf(" · Pipeline → %s", run.ReviewerHarness)
+		}
 		var ackBody strings.Builder
 		ackBody.WriteString(fmt.Sprintf("**Prompt**: %s\n", plan.Instruction))
+		if run.AutoReview {
+			ackBody.WriteString(fmt.Sprintf("**Pipeline**: Stage 1/2 (`%s`) → Stage 2/2 Read-Only Review (`%s`)\n", hName, run.ReviewerHarness))
+		}
 		if len(resources) > 0 {
 			stagedCount := len(atts) - len(plan.Mentions)
 			ackBody.WriteString(fmt.Sprintf("**Attachments**: `%d/%d` downloaded\n", max(0, stagedCount), len(resources)))
@@ -991,14 +1163,18 @@ func (c *HostEntryController) watchRunToFeishu(
 	seenApproval := make(map[string]bool)
 	seenTextIdx := make(map[int]bool)
 	lastStatus := run.Status
+	linkedRunID := run.LinkedRunID
 	lastPatch := time.Time{}
 
-	buildProgressCard := func(title, color, bodyMD string) map[string]any {
+	buildProgressCard := func(title, color, bodyMD string, btns []feishu.ChoiceButton) map[string]any {
 		sub := fmt.Sprintf("Run %s · Session #%s", run.RunID, truncateID(binding.SessionID))
 		if binding.Model != "" {
 			sub += " · " + binding.Model
 		}
 		footer := fmt.Sprintf("OpenReins · %s · Tools %d · Reply to continue", binding.Harness, toolCount)
+		if len(btns) > 0 {
+			return feishu.BuildActionCardV2(title, sub, bodyMD, footer, color, btns)
+		}
 		return feishu.BuildCardV2(title, sub, bodyMD, footer, color, nil)
 	}
 
@@ -1015,7 +1191,7 @@ func (c *HostEntryController) watchRunToFeishu(
 				} else {
 					body += "\n\n_(Stream watcher timed out after 20m)_"
 				}
-				_ = client.PatchCard(context.Background(), replyMID, buildProgressCard("Timed Out · "+binding.Harness, "orange", body))
+				_ = client.PatchCard(context.Background(), replyMID, buildProgressCard("Timed Out · "+binding.Harness, "orange", body, nil))
 			}
 			return
 
@@ -1023,6 +1199,9 @@ func (c *HostEntryController) watchRunToFeishu(
 			if ev.SessionID != "" && ev.SessionID != binding.SessionID {
 				binding.SessionID = ev.SessionID
 				c.sessions.Bind(binding, []string{replyMID}, threadID, rootID, chatID)
+			}
+			if ev.LinkedRunID != "" {
+				linkedRunID = ev.LinkedRunID
 			}
 			if ev.Status != "" {
 				lastStatus = ev.Status
@@ -1102,23 +1281,83 @@ func (c *HostEntryController) watchRunToFeishu(
 				}
 				title := "Completed · " + binding.Harness
 				color := "green"
+				var actionBtns []feishu.ChoiceButton
+
 				if lastStatus == "error" || len(errMsgs) > 0 {
 					title = "Error · " + binding.Harness
 					color = "red"
 				} else if lastStatus == "cancelled" {
 					title = "Cancelled · " + binding.Harness
 					color = "orange"
+				} else if run.PipelineRole == "reviewer" {
+					title = "Review Complete · " + binding.Harness
+					if strings.Contains(finalBody, "CHANGES_REQUESTED") {
+						color = "orange"
+					}
+					c.saveReviewRecord(reviewRecord{
+						ReviewRunID:     run.RunID,
+						ReviewerHarness: binding.Harness,
+						WriterHarness:   run.OriginHarness,
+						WriterSessionID: run.OriginSessionID,
+						WriterScope:     run.OriginScope,
+						RootID:          run.RootID,
+						SubPath:         run.SubPath,
+						ReviewText:      finalBody,
+					})
+					if run.OriginHarness != "" {
+						actionBtns = []feishu.ChoiceButton{
+							{
+								Label: fmt.Sprintf("一键让 %s 修复", run.OriginHarness),
+								Type:  "primary",
+								Value: map[string]any{
+									"action":        "reins_apply_review_fix",
+									"chat_id":       chatID,
+									"review_run_id": run.RunID,
+								},
+							},
+							{
+								Label: "忽略 / 通过 · Dismiss",
+								Type:  "default",
+								Value: map[string]any{
+									"action":        "reins_dismiss_review",
+									"chat_id":       chatID,
+									"review_run_id": run.RunID,
+								},
+							},
+						}
+					}
+				} else if run.AutoReview && run.PipelineRole == "writer" {
+					title = "Stage 1/2 Completed · " + binding.Harness
+				} else {
+					if run.PipelineRole == "fixer" {
+						title = "Fix Completed · " + binding.Harness
+					}
+					revH := harness.DefaultReviewerFor(binding.Harness)
+					actionBtns = []feishu.ChoiceButton{{
+						Label: fmt.Sprintf("让 %s Review 改动", revH),
+						Type:  "default",
+						Value: map[string]any{
+							"action":            "reins_trigger_review",
+							"chat_id":           chatID,
+							"source_harness":    binding.Harness,
+							"source_session_id": binding.SessionID,
+							"source_scope":      binding.Scope,
+							"root_id":           binding.RootID,
+							"reviewer_harness":  revH,
+						},
+					}}
 				}
+
 				chunks := feishu.ChunkMarkdownSafe(finalBody, 3200)
 				if replyMID != "" {
-					if perr := client.PatchCard(wctx, replyMID, buildProgressCard(title, color, chunks[0])); perr != nil {
+					if perr := client.PatchCard(wctx, replyMID, buildProgressCard(title, color, chunks[0], actionBtns)); perr != nil {
 						log.Printf("feishu ws: patch card err=%v", perr)
 					}
 				}
 				var extraIDs []string
 				for i := 1; i < len(chunks); i++ {
 					partTitle := fmt.Sprintf("%s (%d/%d)", title, i+1, len(chunks))
-					if mid, rerr := client.ReplyCard(wctx, replyMID, chatID, buildProgressCard(partTitle, color, chunks[i])); rerr == nil && mid != "" {
+					if mid, rerr := client.ReplyCard(wctx, replyMID, chatID, buildProgressCard(partTitle, color, chunks[i], nil)); rerr == nil && mid != "" {
 						extraIDs = append(extraIDs, mid)
 					}
 				}
@@ -1132,13 +1371,47 @@ func (c *HostEntryController) watchRunToFeishu(
 					}
 					_ = client.AppendLivingDoc(wctx, livingDoc, binding.Harness+" · #"+truncateID(binding.SessionID), fmt.Sprintf("Prompt: %s\n\n%s", promptText, summary))
 				}
+
+				// If Stage 1 of a Pipeline completed cleanly, attach Stage 2 reviewer card & watcher.
+				if lastStatus == "completed" && run.AutoReview && run.PipelineRole == "writer" {
+					for w := 0; w < 10 && linkedRunID == ""; w++ {
+						if curRun, ok := c.harnessMgr.GetRun(run.RunID); ok && curRun.LinkedRunID != "" {
+							linkedRunID = curRun.LinkedRunID
+							break
+						}
+						time.Sleep(150 * time.Millisecond)
+					}
+					if linkedRunID != "" {
+						if revRun, ok := c.harnessMgr.GetRun(linkedRunID); ok {
+							revAck := feishu.BuildCardV2(
+								"Stage 2/2 · Reviewing with "+revRun.Harness,
+								fmt.Sprintf("Inspecting diff from %s #%s (Read-Only)", binding.Harness, truncateID(binding.SessionID)),
+								"_正在自动审阅改动并生成 Findings 报告…_",
+								"OpenReins Pipeline",
+								"blue",
+								nil,
+							)
+							revMID, _ := client.ReplyCard(wctx, replyMID, chatID, revAck)
+							revBinding := feishu.SessionBinding{
+								Harness:   revRun.Harness,
+								Scope:     revRun.Scope,
+								SessionID: revRun.SessionID,
+								RootID:    binding.RootID,
+							}
+							if revMID != "" {
+								c.sessions.Bind(revBinding, []string{revMID}, threadID, rootID, chatID)
+							}
+							go c.watchRunToFeishu(client, revBinding, chatID, revMID, threadID, rootID, livingDoc, "Auto-Review", revRun)
+						}
+					}
+				}
 				return
 			}
 
 		case <-ticker.C:
 			if replyMID != "" && textBuf.Len() > 0 && time.Since(lastPatch) >= 2*time.Second {
 				chunks := feishu.ChunkMarkdownSafe(textBuf.String(), 3200)
-				_ = client.PatchCard(wctx, replyMID, buildProgressCard("Streaming · "+binding.Harness, "blue", chunks[0]))
+				_ = client.PatchCard(wctx, replyMID, buildProgressCard("Streaming · "+binding.Harness, "blue", chunks[0], nil))
 				lastPatch = time.Now()
 			}
 		}
@@ -1186,6 +1459,8 @@ func (c *HostEntryController) buildHelpCard(chatID, activeHarness, activeRoot, a
 	sb.WriteString("- `/model <id|#N> [effort]` — Set model & effort (`low`/`medium`/`high`/`xhigh`/`reset`)\n")
 	sb.WriteString("- `/mode [perm]` — List or set permission mode (`plan`/`default`/`hitl`/`auto`/`turbo`)\n")
 	sb.WriteString("- `sessions` / `/reins sessions` — Recent numbered sessions (`#1 <task>`, click Pin, or quote-reply card)\n")
+	sb.WriteString("- `/pipeline <task>` / `自动审阅` — Stage 1 Write → Stage 2 Cross-Harness Review (+ 1-Click Fix)\n")
+	sb.WriteString("- `审阅` / `/reins review` — Run read-only review on the latest or quoted session\n")
 	sb.WriteString("- `/reins handoff <harness> <task>` — Hand off quoted/last session to another harness\n")
 	sb.WriteString("- `clear` / `/clear` / `/new <task>` — Reset continuation pointer or start a fresh session\n")
 	sb.WriteString("- **Images & Files**: Send images, rich-text (`post`) with images, or files directly (or after a text prompt)\n")
@@ -1200,14 +1475,24 @@ func (c *HostEntryController) buildHelpCard(chatID, activeHarness, activeRoot, a
 	sb.WriteString("- Use `@path/to/file` anywhere in your message (e.g. `explain @internal/entry/runtime.go`) to attach files.\n")
 	sb.WriteString("- Prefix with `@codex <task>`, `@claude <task>`, or `@ag <task>` to route directly to that harness.")
 
-	buttons := []feishu.ChoiceButton{{
-		Label: "项目群管理 · Projects",
-		Type:  "primary",
-		Value: map[string]any{
-			"action":  "reins_open_projects",
-			"chat_id": chatID,
+	buttons := []feishu.ChoiceButton{
+		{
+			Label: "项目群管理 · Projects",
+			Type:  "primary",
+			Value: map[string]any{
+				"action":  "reins_open_projects",
+				"chat_id": chatID,
+			},
 		},
-	}}
+		{
+			Label: "切换 Auto-Review",
+			Type:  "default",
+			Value: map[string]any{
+				"action":  "reins_toggle_autoreview",
+				"chat_id": chatID,
+			},
+		},
+	}
 	return feishu.BuildActionCardV2("OpenReins Remote Console", "Commands, Projects, Models & Media", sb.String(), "OpenReins v1", "blue", buttons)
 }
 
@@ -2044,4 +2329,140 @@ func (c *HostEntryController) buildQuestionResolvedCard(prompt harness.ApprovalP
 	}
 	sub := fmt.Sprintf("%s · Session #%s", prompt.Harness, truncateID(prompt.SessionID))
 	return feishu.BuildCardV2("已提交回答 · Answers Submitted", sub, sb.String(), "OpenReins HITL · Resuming agent execution", "green", nil)
+}
+
+func normalizeHarnessInput(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ag", "agy", "antigravity":
+		return "antigravity"
+	case "claude", "claude-code", "cc":
+		return "claude-code"
+	case "codex", "cx":
+		return "codex"
+	case "dsh", "deepseek":
+		return "dsh"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func (c *HostEntryController) saveReviewRecord(rec reviewRecord) {
+	if rec.ReviewRunID == "" {
+		return
+	}
+	c.revMu.Lock()
+	if len(c.reviews) > 128 {
+		for k := range c.reviews {
+			delete(c.reviews, k)
+			if len(c.reviews) <= 96 {
+				break
+			}
+		}
+	}
+	c.reviews[rec.ReviewRunID] = rec
+	c.revMu.Unlock()
+}
+
+func (c *HostEntryController) buildAutoReviewCard(chatID, activeHarness string, enabled bool, reviewerHarness string) map[string]any {
+	rev := firstString(reviewerHarness, harness.DefaultReviewerFor(activeHarness))
+	stateText := "OFF (仅在点击 Review 按钮或使用 `/pipeline <任务>` 时触发)"
+	btnLabel := "开启默认 Auto-Review"
+	btnType := "primary"
+	color := "blue"
+	if enabled {
+		stateText = fmt.Sprintf("ON (本群每轮写入完成后自动交由 `%s` 做只读 Review)", rev)
+		btnLabel = "关闭默认 Auto-Review"
+		btnType = "default"
+		color = "green"
+	}
+	body := fmt.Sprintf("**Writer**: `%s`\n**Default Reviewer**: `%s`\n**Status**: %s\n\n- 随时可用 `/pipeline <任务>` 单次启用两阶段流水线\n- 用 `自动审阅 on/off` 或 `/reins autoreview <codex|claude>` 切换设置", activeHarness, rev, stateText)
+	buttons := []feishu.ChoiceButton{{
+		Label: btnLabel,
+		Type:  btnType,
+		Value: map[string]any{
+			"action":  "reins_toggle_autoreview",
+			"chat_id": chatID,
+		},
+	}}
+	return feishu.BuildActionCardV2("Cross-Harness Auto-Review Pipeline", "Stage 1 Write → Stage 2 Review", body, "OpenReins Pipeline", color, buttons)
+}
+
+func (c *HostEntryController) triggerReviewAsync(
+	client *feishu.Client,
+	chatID, rootID, defaultScope, livingDoc, srcHarness, srcSessionID, srcScope, reviewerHarness string,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	prefs := c.sessions.GetPrefs(chatID)
+	effRoot := firstString(rootID, prefs.RootID)
+	run, err := c.harnessMgr.Handoff(ctx, harness.HandoffRequest{
+		SourceHarness:   srcHarness,
+		SourceSessionID: srcSessionID,
+		SourceScope:     srcScope,
+		TargetHarness:   reviewerHarness,
+		TargetScope:     defaultScope,
+		RootID:          effRoot,
+		SubPath:         prefs.SubPath,
+		Mode:            "review",
+		OriginHarness:   srcHarness,
+		OriginSessionID: srcSessionID,
+		OriginScope:     srcScope,
+	})
+	if err != nil {
+		if chatID != "" {
+			_, _ = client.ReplyCard(ctx, "", chatID, feishu.BuildCardV2("Review Failed", reviewerHarness, err.Error(), "", "red", nil))
+		}
+		return
+	}
+	ack := feishu.BuildCardV2(
+		"Reviewing · "+reviewerHarness,
+		fmt.Sprintf("Inspecting %s #%s (Read-Only)", srcHarness, truncateID(srcSessionID)),
+		"_正在进行跨 Harness 代码审阅，完成后推送报告与一键修复按钮…_",
+		"OpenReins Pipeline",
+		"blue",
+		nil,
+	)
+	mid, _ := client.ReplyCard(ctx, "", chatID, ack)
+	binding := feishu.SessionBinding{Harness: run.Harness, Scope: run.Scope, SessionID: run.SessionID, RootID: effRoot}
+	c.sessions.Bind(binding, []string{mid}, "", "", chatID)
+	go c.watchRunToFeishu(client, binding, chatID, mid, "", "", livingDoc, "Code Review", run)
+}
+
+func (c *HostEntryController) applyReviewFixAsync(
+	client *feishu.Client,
+	chatID, defaultScope, livingDoc string,
+	rec reviewRecord,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	prefs := c.sessions.GetPrefs(chatID)
+	fixRun, err := c.harnessMgr.ApplyReviewFix(ctx, harness.ReviewFixRequest{
+		ReviewRunID:     rec.ReviewRunID,
+		WriterHarness:   rec.WriterHarness,
+		WriterSessionID: rec.WriterSessionID,
+		WriterScope:     firstString(rec.WriterScope, defaultScope),
+		RootID:          firstString(rec.RootID, prefs.RootID),
+		SubPath:         firstString(rec.SubPath, prefs.SubPath),
+		ReviewText:      rec.ReviewText,
+		Model:           prefs.Model,
+		Effort:          prefs.Effort,
+	})
+	if err != nil {
+		if chatID != "" {
+			_, _ = client.ReplyCard(ctx, "", chatID, feishu.BuildCardV2("Fix Launch Failed", rec.WriterHarness, err.Error(), "", "red", nil))
+		}
+		return
+	}
+	ack := feishu.BuildCardV2(
+		"Fixing Review Findings · "+fixRun.Harness,
+		fmt.Sprintf("Session #%s · From %s Review", truncateID(fixRun.SessionID), rec.ReviewerHarness),
+		"_原 Agent 已收到 Review 意见并开始修复与验证…_",
+		"OpenReins Pipeline",
+		"blue",
+		nil,
+	)
+	mid, _ := client.ReplyCard(ctx, "", chatID, ack)
+	binding := feishu.SessionBinding{Harness: fixRun.Harness, Scope: fixRun.Scope, SessionID: fixRun.SessionID, RootID: fixRun.RootID}
+	c.sessions.Bind(binding, []string{mid}, "", "", chatID)
+	go c.watchRunToFeishu(client, binding, chatID, mid, "", "", livingDoc, "Fix Review Findings", fixRun)
 }

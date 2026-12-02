@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
-import { FileEdit, FileText, Globe, Search, Terminal, Wrench } from "lucide-react";
-import type { TranscriptEvent } from "../types";
+import { FileEdit, FileText, GitCompare, Globe, Search, Terminal, Wrench } from "lucide-react";
+import type { ActiveRun, TranscriptEvent } from "../types";
 import { MarkdownContent } from "../lib/markdown";
 import { ApprovalCard, type ApprovalDetail, type ApprovalRisk } from "./ui/approval-card-clean";
 import { Badge } from "./ui/badge-clean";
@@ -15,12 +15,19 @@ interface Props {
   loading?: boolean;
   isRunning?: boolean;
   showThinking?: boolean;
+  activeRun?: ActiveRun | null;
+  currentHarness?: string;
+  hasTargetSession?: boolean;
   onApprove: (
     approvalId: string,
     approved: boolean,
     note?: string,
     answers?: Record<string, string>
   ) => Promise<void> | void;
+  onTriggerReview?: (reviewerHarness?: string) => Promise<void> | void;
+  onApplyReviewFix?: (extraNote?: string) => Promise<void> | void;
+  onDismissReview?: () => Promise<void> | void;
+  onSelectRun?: (runId: string) => void;
 }
 
 type MergedTool = TranscriptEvent & {
@@ -38,9 +45,18 @@ export const SessionThread: React.FC<Props> = ({
   loading = false,
   isRunning = false,
   showThinking = true,
+  activeRun,
+  currentHarness,
+  hasTargetSession = false,
   onApprove,
+  onTriggerReview,
+  onApplyReviewFix,
+  onDismissReview,
+  onSelectRun,
 }) => {
   const segments = useMemo(() => buildSegments(events), [events]);
+  const [fixNote, setFixNote] = useState("");
+  const [pipeBusy, setPipeBusy] = useState(false);
 
   if (loading && events.length === 0) {
     return (
@@ -74,8 +90,70 @@ export const SessionThread: React.FC<Props> = ({
     (lastSeg.event.kind === "approval_request" || lastSeg.event.kind === "question_request");
   const shouldShowThinking = showThinking && isRunning && !hasRunningTool && !waitingApproval;
 
+  const effHarness = activeRun?.harness || currentHarness || "antigravity";
+  const defaultReviewer = effHarness === "codex" ? "claude-code" : "codex";
+  const isPipelineStage =
+    Boolean(activeRun?.pipeline_role) &&
+    (activeRun?.pipeline_role !== "writer" || Boolean(activeRun?.auto_review));
+  const canTriggerManualReview =
+    Boolean(onTriggerReview) &&
+    !isRunning &&
+    events.length > 0 &&
+    activeRun?.pipeline_role !== "reviewer" &&
+    (activeRun?.status === "completed" || (!activeRun && hasTargetSession));
+
   return (
     <div style={{ maxWidth: 740, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
+      {isPipelineStage && activeRun && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "8px 12px",
+            borderRadius: 10,
+            border: "1px solid var(--border)",
+            background: "var(--surface)",
+            fontSize: 12.5,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Badge
+              tone={
+                activeRun.pipeline_role === "reviewer"
+                  ? "info"
+                  : activeRun.pipeline_role === "fixer"
+                    ? "warning"
+                    : "success"
+              }
+            >
+              {activeRun.pipeline_role === "writer"
+                ? `Stage 1/2 · ${activeRun.harness}`
+                : activeRun.pipeline_role === "reviewer"
+                  ? `Stage 2/2 · Review (${activeRun.harness})`
+                  : `Fixing · ${activeRun.harness}`}
+            </Badge>
+            <span style={{ color: "var(--muted)" }}>
+              {activeRun.pipeline_role === "writer" && activeRun.reviewer_harness
+                ? `Auto-review paired with ${activeRun.reviewer_harness}`
+                : activeRun.origin_harness
+                  ? `From ${activeRun.origin_harness}${activeRun.origin_session_id ? ` #${activeRun.origin_session_id.slice(0, 8)}` : ""}`
+                  : ""}
+            </span>
+          </div>
+          {activeRun.linked_run_id && onSelectRun && (
+            <Button size="sm" variant="secondary" onClick={() => onSelectRun(activeRun.linked_run_id!)}>
+              {activeRun.pipeline_role === "writer"
+                ? "View Stage 2 Review"
+                : activeRun.pipeline_role === "reviewer"
+                  ? "View Fix Run"
+                  : "Open Linked Run"}
+            </Button>
+          )}
+        </div>
+      )}
+
       {segments.map((seg, i) => {
         if (seg.type === "tool_group") {
           if (seg.tools.length === 1) {
@@ -163,6 +241,129 @@ export const SessionThread: React.FC<Props> = ({
       {shouldShowThinking && (
         <div>
           <ThinkingLoader phases={["Running agent", "Streaming output"]} size="sm" variant="pill" />
+        </div>
+      )}
+
+      {activeRun?.pipeline_role === "reviewer" && activeRun.status === "completed" && (
+        <div
+          style={{
+            border: "1px solid var(--border)",
+            borderRadius: 12,
+            background: "var(--surface)",
+            padding: "12px 14px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          {activeRun.linked_run_id ? (
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 12.5, color: "var(--text)" }}>
+                ✓ Sent findings to <strong>{activeRun.origin_harness || "writer"}</strong> for fixing
+              </span>
+              {onSelectRun && (
+                <Button size="sm" variant="secondary" onClick={() => onSelectRun(activeRun.linked_run_id!)}>
+                  View Fix Run
+                </Button>
+              )}
+            </div>
+          ) : activeRun.review_dismissed ? (
+            <div style={{ fontSize: 12.5, color: "var(--muted)" }}>Review dismissed / accepted</div>
+          ) : (
+            <>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Badge tone="warning">Review Complete · Decision Required</Badge>
+                <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                  Target: {activeRun.origin_harness || "writer"}{" "}
+                  {activeRun.origin_session_id ? `#${activeRun.origin_session_id.slice(0, 8)}` : ""}
+                </span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  value={fixNote}
+                  onChange={(e) => setFixNote(e.target.value)}
+                  placeholder="Optional fix note (e.g. fix P1 findings only)…"
+                  style={{
+                    flex: "1 1 220px",
+                    height: 32,
+                    padding: "0 10px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: "var(--canvas, var(--page))",
+                    color: "var(--text)",
+                    fontSize: 12.5,
+                  }}
+                />
+                {onApplyReviewFix && activeRun.origin_harness && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={pipeBusy}
+                    onClick={async () => {
+                      setPipeBusy(true);
+                      try {
+                        await onApplyReviewFix(fixNote.trim() || undefined);
+                      } finally {
+                        setPipeBusy(false);
+                      }
+                    }}
+                  >
+                    Fix with {activeRun.origin_harness}
+                  </Button>
+                )}
+                {onDismissReview && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={pipeBusy}
+                    onClick={async () => {
+                      setPipeBusy(true);
+                      try {
+                        await onDismissReview();
+                      } finally {
+                        setPipeBusy(false);
+                      }
+                    }}
+                  >
+                    Dismiss
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {canTriggerManualReview && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            paddingTop: 8,
+            borderTop: "1px solid var(--border)",
+          }}
+        >
+          <span style={{ fontSize: 12, color: "var(--muted)" }}>Cross-harness verification</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<GitCompare size={13} />}
+            loading={pipeBusy}
+            onClick={async () => {
+              if (!onTriggerReview) return;
+              setPipeBusy(true);
+              try {
+                await onTriggerReview(defaultReviewer);
+              } finally {
+                setPipeBusy(false);
+              }
+            }}
+          >
+            Review Changes with {defaultReviewer === "claude-code" ? "Claude Code" : "Codex"}
+          </Button>
         </div>
       )}
     </div>

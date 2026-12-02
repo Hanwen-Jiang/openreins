@@ -619,3 +619,44 @@ func randHex(n int) string {
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
+
+// ParseOpenReinsQuestionsTag extracts structured questions from <OPENREINS_QUESTIONS>...</OPENREINS_QUESTIONS> blocks and returns cleaned prose.
+func ParseOpenReinsQuestionsTag(raw string) (string, []QuestionItem, bool) {
+	low := strings.ToLower(raw)
+	const openTag = "<openreins_questions>"
+	const closeTag = "</openreins_questions>"
+	oi := strings.Index(low, openTag)
+	if oi < 0 {
+		return strings.TrimSpace(raw), nil, false
+	}
+	innerStart := oi + len(openTag)
+	ciRel := strings.Index(low[innerStart:], closeTag)
+	var inner string
+	var after string
+	if ciRel >= 0 {
+		inner = raw[innerStart : innerStart+ciRel]
+		after = raw[innerStart+ciRel+len(closeTag):]
+	} else {
+		inner = raw[innerStart:]
+	}
+	cleanText := strings.TrimSpace(strings.TrimSpace(raw[:oi]) + "\n\n" + strings.TrimSpace(after))
+	inner = strings.TrimSpace(inner)
+	if strings.HasPrefix(inner, "```") {
+		if nl := strings.IndexByte(inner, '\n'); nl >= 0 {
+			inner = inner[nl+1:]
+		}
+		if endFence := strings.LastIndex(inner, "```"); endFence >= 0 {
+			inner = inner[:endFence]
+		}
+		inner = strings.TrimSpace(inner)
+	}
+	wrapped := inner
+	if strings.HasPrefix(inner, "[") {
+		wrapped = `{"questions":` + inner + `}`
+	}
+	qs, ok := ParseToolQuestions("ask_question", wrapped)
+	if !ok {
+		return strings.TrimSpace(raw), nil, false
+	}
+	return cleanText, qs, true
+}

@@ -9,6 +9,7 @@ import {
   Eye,
   FileText,
   FolderGit2,
+  GitCompare,
   Lock,
   Paperclip,
   Plus,
@@ -56,6 +57,8 @@ interface Props {
     effort: string;
     permissionMode: string;
     attachments: PromptAttachment[];
+    autoReview?: boolean;
+    reviewerHarness?: string;
   }) => Promise<void> | void;
   onCancelRun: () => void;
 }
@@ -116,8 +119,10 @@ export const AgentComposer: React.FC<Props> = ({
   const [thinking, setThinking] = useState(true);
   const [effort, setEffort] = useState<ModelEffort>(clampEffort(catalog.default_effort));
   const [permMode, setPermMode] = useState(catalog.default_permission || "hitl");
+  const [autoReview, setAutoReview] = useState(false);
+  const [reviewerHarness, setReviewerHarness] = useState(harness === "codex" ? "claude-code" : "codex");
 
-  const [openMenu, setOpenMenu] = useState<"context" | "agent" | "perm" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"context" | "agent" | "pipeline" | "perm" | null>(null);
   const [ctxFlyout, setCtxFlyout] = useState<"folder" | "mentions" | "actions" | null>(null);
   const [mentionQuery, setMentionQuery] = useState("");
   const [mentionHits, setMentionHits] = useState<SearchHit[]>([]);
@@ -136,6 +141,9 @@ export const AgentComposer: React.FC<Props> = ({
     setPermMode(catalog.default_permission || catalog.permissions[0]?.id || "hitl");
     if (catalog.locked_scope && catalog.locked_scope !== scope) {
       onChangeScope(catalog.locked_scope);
+    }
+    if (reviewerHarness === harness) {
+      setReviewerHarness(harness === "codex" ? "claude-code" : "codex");
     }
   }, [harness, catalog.harness, catalog.default_model, catalog.default_permission]);
 
@@ -246,6 +254,8 @@ export const AgentComposer: React.FC<Props> = ({
       effort: effectiveEffort,
       permissionMode: permMode,
       attachments,
+      autoReview,
+      reviewerHarness: autoReview ? reviewerHarness : undefined,
     });
     setPrompt("");
     setAttachments([]);
@@ -602,6 +612,66 @@ export const AgentComposer: React.FC<Props> = ({
                 onEffortChange={(eff) => setEffort(eff)}
               />
             )}
+
+            {/* Cross-Harness Write → Review Pipeline Toggle */}
+            <div className="ag-anchor">
+              <button
+                type="button"
+                className="ag-ghost-trigger"
+                aria-expanded={openMenu === "pipeline"}
+                onClick={() => setOpenMenu((m) => (m === "pipeline" ? null : "pipeline"))}
+                style={
+                  autoReview
+                    ? {
+                        color: "var(--accent)",
+                        background: "var(--accent-soft, rgba(59,130,246,0.1))",
+                        fontWeight: 600,
+                      }
+                    : undefined
+                }
+                title="Cross-Harness Two-Stage Pipeline: Write → Auto Review"
+              >
+                <GitCompare size={13} style={{ flexShrink: 0 }} />
+                <span>{autoReview ? `→ ${HARNESS_DISPLAY[reviewerHarness] || reviewerHarness}` : "Auto-Review"}</span>
+                <ChevronDown size={11} style={{ color: "var(--muted)" }} />
+              </button>
+
+              {openMenu === "pipeline" && (
+                <div className="ag-popover" style={{ minWidth: 270 }}>
+                  <div className="ag-menu-header">Cross-Harness Pipeline</div>
+                  <button
+                    type="button"
+                    className="ag-menu-row"
+                    onClick={() => {
+                      setAutoReview(false);
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <span className="ag-menu-row-main">Off — Single Agent</span>
+                    {!autoReview && <Check size={13} />}
+                  </button>
+                  {["codex", "claude-code", "antigravity"]
+                    .filter((id) => id !== harness)
+                    .map((revId) => (
+                      <button
+                        type="button"
+                        key={revId}
+                        className="ag-menu-row"
+                        onClick={() => {
+                          setReviewerHarness(revId);
+                          setAutoReview(true);
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span className="ag-menu-row-main">
+                          Write → Review with {HARNESS_DISPLAY[revId] || revId}
+                        </span>
+                        {autoReview && reviewerHarness === revId && <Check size={13} />}
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="ag-bar-right">

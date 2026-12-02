@@ -208,6 +208,15 @@ func TestExtractIncomingContentAndProjectRouting(t *testing.T) {
 	if p := ParseMessage("/new fresh task", nil, "antigravity", true); p == nil || p.Action != "run" || p.Mode != "new" || !p.ExplicitNew {
 		t.Fatalf("expected ExplicitNew=true for /new, got %+v", p)
 	}
+	if p := ParseMessage("/pipeline refactor cache layer", nil, "antigravity", true); p == nil || p.Action != "run" || !p.AutoReview || p.Instruction != "refactor cache layer" {
+		t.Fatalf("expected AutoReview=true for /pipeline, got %+v", p)
+	}
+	if p := ParseMessage("/reins autoreview on", nil, "antigravity", true); p == nil || p.Action != "autoreview" || p.TargetHarness != "on" {
+		t.Fatalf("expected autoreview on, got %+v", p)
+	}
+	if p := ParseMessage("审阅", nil, "antigravity", true); p == nil || p.Action != "review_last" {
+		t.Fatalf("expected review_last for 审阅, got %+v", p)
+	}
 
 	storePath := filepath.Join(t.TempDir(), "feishu.json")
 	store := NewSessionStore(storePath)

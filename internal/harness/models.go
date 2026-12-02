@@ -328,6 +328,7 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 			DefaultPermission: "turbo",
 			Actions: []SlashAction{
 				{Command: "/plan", Label: "Plan First", Description: "Draft an implementation plan before editing"},
+				{Command: "/pipeline", Label: "Write → Review", Description: "Implement changes, then auto-handoff for cross-harness review"},
 				{Command: "/boost", Label: "Deep Boost", Description: "Deep analysis and rigorous verification"},
 				{Command: "/goal", Label: "Goal Loop", Description: "Keep iterating until the objective is verified"},
 				{Command: "/grill-me", Label: "Grill Me", Description: "Clarify ambiguous design decisions interactively"},
@@ -350,6 +351,8 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 			DefaultPermission: "hitl",
 			Actions: []SlashAction{
 				{Command: "/review", Label: "Code Review", Description: "Review uncommitted changes or current branch"},
+				{Command: "/pipeline", Label: "Write → Review", Description: "Implement changes, then auto-handoff for cross-harness review"},
+				{Command: "/grill-me", Label: "Grill Me", Description: "Clarify design decisions step-by-step"},
 				{Command: "/diff", Label: "Inspect Diff", Description: "Summarize git diff and changed files"},
 				{Command: "/compact", Label: "Compact Thread", Description: "Condense conversation context"},
 				{Command: "/init", Label: "Generate AGENTS.md", Description: "Bootstrap repo coding instructions"},
@@ -374,6 +377,8 @@ func BuildCatalogs(scopes *scope.Manager) []HarnessCatalog {
 			DefaultPermission: "hitl",
 			Actions: []SlashAction{
 				{Command: "/compact", Label: "Compact", Description: "Summarize conversation history to save context"},
+				{Command: "/pipeline", Label: "Write → Review", Description: "Implement changes, then auto-handoff for cross-harness review"},
+				{Command: "/grill-me", Label: "Grill Me", Description: "Clarify design decisions interactively"},
 				{Command: "/review", Label: "Review", Description: "Audit changes for bugs and edge cases"},
 				{Command: "/init", Label: "Init CLAUDE.md", Description: "Create project memory guide"},
 				{Command: "/doctor", Label: "Doctor", Description: "Check workspace & toolchain diagnostics"},

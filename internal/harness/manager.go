@@ -19,15 +19,32 @@ import (
 
 // ActiveRun describes a running or recently completed harness execution.
 type ActiveRun struct {
-	RunID     string            `json:"run_id"`
-	Harness   string            `json:"harness"`
-	Scope     string            `json:"scope"`
-	RootID    string            `json:"root_id,omitempty"`
-	SessionID string            `json:"session_id"`
-	Status    string            `json:"status"`
-	Events    []TranscriptEvent `json:"events"`
-	StartedAt int64             `json:"started_at"`
-	cancel    func()
+	RunID           string            `json:"run_id"`
+	Harness         string            `json:"harness"`
+	Scope           string            `json:"scope"`
+	RootID          string            `json:"root_id,omitempty"`
+	SubPath         string            `json:"sub_path,omitempty"`
+	SessionID       string            `json:"session_id"`
+	Status          string            `json:"status"`
+	Events          []TranscriptEvent `json:"events"`
+	StartedAt       int64             `json:"started_at"`
+	PipelineRole    string            `json:"pipeline_role,omitempty"`
+	AutoReview      bool              `json:"auto_review,omitempty"`
+	ReviewerHarness string            `json:"reviewer_harness,omitempty"`
+	OriginHarness   string            `json:"origin_harness,omitempty"`
+	OriginSessionID string            `json:"origin_session_id,omitempty"`
+	OriginScope     string            `json:"origin_scope,omitempty"`
+	LinkedRunID     string            `json:"linked_run_id,omitempty"`
+	ReviewDismissed bool              `json:"review_dismissed,omitempty"`
+	cancel          func()
+}
+
+// DefaultReviewerFor returns the cross-harness reviewer paired with writerHarness.
+func DefaultReviewerFor(writerHarness string) string {
+	if strings.EqualFold(strings.TrimSpace(writerHarness), "codex") {
+		return "claude-code"
+	}
+	return "codex"
 }
 
 // HostAccessor is satisfied by *agent.Daemon without creating a circular package import.
@@ -116,20 +133,36 @@ func (m *Manager) SubscribeRun(runID string, fn func(LiveEvent)) func() {
 				continue
 			}
 			snapshot = append(snapshot, LiveEvent{
-				RunID:     r.RunID,
-				Harness:   r.Harness,
-				Scope:     r.Scope,
-				SessionID: r.SessionID,
-				Event:     tev,
+				RunID:           r.RunID,
+				Harness:         r.Harness,
+				Scope:           r.Scope,
+				SessionID:       r.SessionID,
+				Event:           tev,
+				PipelineRole:    r.PipelineRole,
+				AutoReview:      r.AutoReview,
+				ReviewerHarness: r.ReviewerHarness,
+				OriginHarness:   r.OriginHarness,
+				OriginSessionID: r.OriginSessionID,
+				OriginScope:     r.OriginScope,
+				LinkedRunID:     r.LinkedRunID,
+				ReviewDismissed: r.ReviewDismissed,
 			})
 		}
 		if r.Status == "completed" || r.Status == "cancelled" || r.Status == "error" {
 			snapshot = append(snapshot, LiveEvent{
-				RunID:     r.RunID,
-				Harness:   r.Harness,
-				Scope:     r.Scope,
-				SessionID: r.SessionID,
-				Status:    r.Status,
+				RunID:           r.RunID,
+				Harness:         r.Harness,
+				Scope:           r.Scope,
+				SessionID:       r.SessionID,
+				Status:          r.Status,
+				PipelineRole:    r.PipelineRole,
+				AutoReview:      r.AutoReview,
+				ReviewerHarness: r.ReviewerHarness,
+				OriginHarness:   r.OriginHarness,
+				OriginSessionID: r.OriginSessionID,
+				OriginScope:     r.OriginScope,
+				LinkedRunID:     r.LinkedRunID,
+				ReviewDismissed: r.ReviewDismissed,
 			})
 		}
 	}
@@ -200,6 +233,19 @@ func (m *Manager) GetTranscript(ctx context.Context, harnessID, scopeName, sessi
 	return a.GetTranscript(ctx, m.host.Scopes(), scopeName, sessionID)
 }
 
+// GetRun returns a thread-safe snapshot of a single run by runID.
+func (m *Manager) GetRun(runID string) (*ActiveRun, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	r, ok := m.runs[runID]
+	if !ok {
+		return nil, false
+	}
+	cp := *r
+	cp.Events = append([]TranscriptEvent(nil), r.Events...)
+	return &cp, true
+}
+
 func (m *Manager) resolveSessionPrefix(ctx context.Context, harnessID, rawID string) string {
 	rawID = strings.TrimSpace(rawID)
 	if rawID == "" || len(rawID) >= 32 {
@@ -234,13 +280,23 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 	}
 	req.SessionID = m.resolveSessionPrefix(ctx, req.Harness, req.SessionID)
 	if req.Prompt != "" {
-		req.Prompt = expandSlashWorkflowPrompt(req.Prompt)
+		cleanP, pipeFlag := parsePipelineAndWorkflowPrompt(req.Prompt)
+		req.Prompt = cleanP
+		if pipeFlag {
+			req.AutoReview = true
+		}
 	}
 	if req.RunID == "" {
 		req.RunID = "run_" + randHex(6)
 	}
 	if req.Scope == "" {
 		req.Scope = m.host.Scopes().DefaultScope()
+	}
+	if req.AutoReview && req.PipelineRole == "" {
+		req.PipelineRole = "writer"
+		if strings.TrimSpace(req.ReviewerHarness) == "" {
+			req.ReviewerHarness = DefaultReviewerFor(req.Harness)
+		}
 	}
 
 	// Stage uploaded attachments and @file mentions for the harness prompt
@@ -280,12 +336,19 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 	}
 
 	run := &ActiveRun{
-		RunID:     req.RunID,
-		Harness:   req.Harness,
-		Scope:     req.Scope,
-		RootID:    req.RootID,
-		SessionID: req.SessionID,
-		Status:    "running",
+		RunID:           req.RunID,
+		Harness:         req.Harness,
+		Scope:           req.Scope,
+		RootID:          req.RootID,
+		SubPath:         req.SubPath,
+		SessionID:       req.SessionID,
+		Status:          "running",
+		PipelineRole:    req.PipelineRole,
+		AutoReview:      req.AutoReview,
+		ReviewerHarness: req.ReviewerHarness,
+		OriginHarness:   req.OriginHarness,
+		OriginSessionID: req.OriginSessionID,
+		OriginScope:     req.OriginScope,
 		Events: []TranscriptEvent{{
 			Index:     0,
 			Kind:      "user",
@@ -298,8 +361,11 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 	m.runs[run.RunID] = run
 	m.mu.Unlock()
 
+	var reviewOnce sync.Once
 	emit := func(ev LiveEvent) {
 		m.mu.Lock()
+		var linked string
+		var dismissed bool
 		if r, ok := m.runs[req.RunID]; ok {
 			if ev.SessionID != "" {
 				r.SessionID = ev.SessionID
@@ -311,6 +377,20 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 				ev.Event.Index = len(r.Events)
 				r.Events = append(r.Events, ev.Event)
 			}
+			linked = r.LinkedRunID
+			dismissed = r.ReviewDismissed
+		}
+		ev.PipelineRole = req.PipelineRole
+		ev.AutoReview = req.AutoReview
+		ev.ReviewerHarness = req.ReviewerHarness
+		ev.OriginHarness = req.OriginHarness
+		ev.OriginSessionID = req.OriginSessionID
+		ev.OriginScope = req.OriginScope
+		if ev.LinkedRunID == "" {
+			ev.LinkedRunID = linked
+		}
+		if !ev.ReviewDismissed {
+			ev.ReviewDismissed = dismissed
 		}
 		var subs []func(LiveEvent)
 		if subMap := m.runSubs[req.RunID]; len(subMap) > 0 {
@@ -324,16 +404,27 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*ActiveRun, err
 			fn(ev)
 		}
 		m.host.Emit("harness.event", ev)
+		if req.AutoReview && req.PipelineRole == "writer" && ev.Status == "completed" {
+			reviewOnce.Do(func() {
+				go m.launchStage2Review(req, run.RunID)
+			})
+		}
 	}
 
 	// Emit initial user message event
 	m.host.Emit("harness.event", LiveEvent{
-		RunID:     run.RunID,
-		Harness:   req.Harness,
-		Scope:     req.Scope,
-		SessionID: run.SessionID,
-		Status:    "running",
-		Event:     run.Events[0],
+		RunID:           run.RunID,
+		Harness:         req.Harness,
+		Scope:           req.Scope,
+		SessionID:       run.SessionID,
+		Status:          "running",
+		Event:           run.Events[0],
+		PipelineRole:    run.PipelineRole,
+		AutoReview:      run.AutoReview,
+		ReviewerHarness: run.ReviewerHarness,
+		OriginHarness:   run.OriginHarness,
+		OriginSessionID: run.OriginSessionID,
+		OriginScope:     run.OriginScope,
 	})
 
 	sessID, cancel, err := a.StartRun(context.Background(), m.host.Scopes(), hostCwd, readOnly, req, m.broker, emit)
@@ -400,14 +491,178 @@ func (m *Manager) Handoff(ctx context.Context, req HandoffRequest) (*ActiveRun, 
 		}
 	}
 	prompt := ComposeHandoffPrompt(req, transcript, gitSt, gitDiff)
-	return m.StartRun(ctx, RunRequest{
-		Harness: req.TargetHarness,
-		Scope:   req.TargetScope,
-		RootID:  req.RootID,
-		SubPath: req.SubPath,
-		Prompt:  prompt,
-		Model:   req.Model,
+	origH := firstNonEmpty(req.OriginHarness, req.SourceHarness)
+	origSID := firstNonEmpty(req.OriginSessionID, req.SourceSessionID)
+	origSc := firstNonEmpty(req.OriginScope, req.SourceScope)
+	runReq := RunRequest{
+		Harness:         req.TargetHarness,
+		Scope:           req.TargetScope,
+		RootID:          req.RootID,
+		SubPath:         req.SubPath,
+		Prompt:          prompt,
+		Model:           req.Model,
+		OriginHarness:   origH,
+		OriginSessionID: origSID,
+		OriginScope:     origSc,
+	}
+	if req.Mode == "review" {
+		runReq.PermissionMode = "plan"
+		runReq.PipelineRole = "reviewer"
+	}
+	return m.StartRun(ctx, runReq)
+}
+
+func (m *Manager) emitStatusUpdate(runID string, linkedRunID string, dismissed bool, msg string) {
+	m.mu.Lock()
+	r, ok := m.runs[runID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if linkedRunID != "" {
+		r.LinkedRunID = linkedRunID
+	}
+	if dismissed {
+		r.ReviewDismissed = true
+	}
+	stEv := TranscriptEvent{
+		Index:     len(r.Events),
+		Kind:      "status",
+		Content:   msg,
+		Timestamp: time.Now().Unix(),
+	}
+	r.Events = append(r.Events, stEv)
+	ev := LiveEvent{
+		RunID:           r.RunID,
+		Harness:         r.Harness,
+		Scope:           r.Scope,
+		SessionID:       r.SessionID,
+		Status:          r.Status,
+		Event:           stEv,
+		PipelineRole:    r.PipelineRole,
+		AutoReview:      r.AutoReview,
+		ReviewerHarness: r.ReviewerHarness,
+		OriginHarness:   r.OriginHarness,
+		OriginSessionID: r.OriginSessionID,
+		OriginScope:     r.OriginScope,
+		LinkedRunID:     r.LinkedRunID,
+		ReviewDismissed: r.ReviewDismissed,
+	}
+	var subs []func(LiveEvent)
+	if subMap := m.runSubs[runID]; len(subMap) > 0 {
+		subs = make([]func(LiveEvent), 0, len(subMap))
+		for _, fn := range subMap {
+			subs = append(subs, fn)
+		}
+	}
+	m.mu.Unlock()
+	for _, fn := range subs {
+		fn(ev)
+	}
+	m.host.Emit("harness.event", ev)
+}
+
+func (m *Manager) launchStage2Review(writerReq RunRequest, writerRunID string) {
+	writerSessionID := writerReq.SessionID
+	if wr, ok := m.GetRun(writerRunID); ok && wr.SessionID != "" {
+		writerSessionID = wr.SessionID
+	}
+	reviewerH := firstNonEmpty(writerReq.ReviewerHarness, DefaultReviewerFor(writerReq.Harness))
+	reviewerScope := m.host.Scopes().DefaultScope()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	revRun, err := m.Handoff(ctx, HandoffRequest{
+		SourceHarness:   writerReq.Harness,
+		SourceSessionID: writerSessionID,
+		SourceScope:     writerReq.Scope,
+		TargetHarness:   reviewerH,
+		TargetScope:     reviewerScope,
+		RootID:          writerReq.RootID,
+		SubPath:         writerReq.SubPath,
+		Mode:            "review",
+		OriginHarness:   writerReq.Harness,
+		OriginSessionID: writerSessionID,
+		OriginScope:     writerReq.Scope,
 	})
+	if err != nil {
+		m.emitStatusUpdate(writerRunID, "", false, fmt.Sprintf("Auto-Review launch failed (%s): %v", reviewerH, err))
+		return
+	}
+	m.emitStatusUpdate(writerRunID, revRun.RunID, false, fmt.Sprintf("Stage 2 Auto-Review started with %s (%s)", reviewerH, revRun.RunID))
+}
+
+// ApplyReviewFix injects review findings back into the original writer session for 1-click remediation.
+func (m *Manager) ApplyReviewFix(ctx context.Context, req ReviewFixRequest) (*ActiveRun, error) {
+	var revReviewer string
+	if req.ReviewRunID != "" {
+		if revRun, ok := m.GetRun(req.ReviewRunID); ok {
+			revReviewer = revRun.Harness
+			if req.WriterHarness == "" {
+				req.WriterHarness = revRun.OriginHarness
+			}
+			if req.WriterSessionID == "" {
+				req.WriterSessionID = revRun.OriginSessionID
+			}
+			if req.WriterScope == "" {
+				req.WriterScope = revRun.OriginScope
+			}
+			if req.RootID == "" {
+				req.RootID = revRun.RootID
+			}
+			if req.SubPath == "" {
+				req.SubPath = revRun.SubPath
+			}
+			if strings.TrimSpace(req.ReviewText) == "" {
+				var parts []string
+				for _, ev := range revRun.Events {
+					if ev.Kind == "assistant_text" && strings.TrimSpace(ev.Content) != "" {
+						parts = append(parts, strings.TrimSpace(ev.Content))
+					}
+				}
+				req.ReviewText = strings.Join(parts, "\n\n")
+			}
+		}
+	}
+	if strings.TrimSpace(req.WriterHarness) == "" {
+		return nil, fmt.Errorf("writer_harness is required")
+	}
+	if strings.TrimSpace(req.ReviewText) == "" {
+		return nil, fmt.Errorf("review_text is empty")
+	}
+	var sb strings.Builder
+	sb.WriteString("<CROSS_HARNESS_REVIEW_FEEDBACK>\n")
+	sb.WriteString(strings.TrimSpace(req.ReviewText))
+	sb.WriteString("\n</CROSS_HARNESS_REVIEW_FEEDBACK>\n\n")
+	sb.WriteString("Please address all valid issues identified in the cross-harness review above, run tests/build to verify your fixes, and summarize what changed.")
+	if strings.TrimSpace(req.ExtraNote) != "" {
+		sb.WriteString("\n\nAdditional user guidance: " + strings.TrimSpace(req.ExtraNote))
+	}
+	fixRun, err := m.StartRun(ctx, RunRequest{
+		Harness:         req.WriterHarness,
+		Scope:           req.WriterScope,
+		RootID:          req.RootID,
+		SubPath:         req.SubPath,
+		SessionID:       req.WriterSessionID,
+		Prompt:          sb.String(),
+		Model:           req.Model,
+		Effort:          req.Effort,
+		PipelineRole:    "fixer",
+		OriginHarness:   revReviewer,
+		OriginSessionID: req.ReviewRunID,
+	})
+	if err == nil && req.ReviewRunID != "" {
+		m.emitStatusUpdate(req.ReviewRunID, fixRun.RunID, false, fmt.Sprintf("Sent findings to %s for fixing (%s)", req.WriterHarness, fixRun.RunID))
+	}
+	return fixRun, err
+}
+
+// DismissReview marks a review run as dismissed/accepted by the user.
+func (m *Manager) DismissReview(reviewRunID string) bool {
+	if _, ok := m.GetRun(reviewRunID); !ok {
+		return false
+	}
+	m.emitStatusUpdate(reviewRunID, "", true, "Review dismissed by user.")
+	return true
 }
 
 // ComposeHandoffPrompt assembles a clean cross-harness Handoff prompt containing history digest and Git diff.
@@ -444,7 +699,11 @@ func ComposeHandoffPrompt(req HandoffRequest, transcript []TranscriptEvent, gitS
 	}
 	sb.WriteString("</HANDOFF_CONTEXT>\n\n")
 	if req.Mode == "review" {
-		sb.WriteString("Please perform a thorough code & architecture review of the handoff context and git diff above.\n\n")
+		sb.WriteString("Please perform a strict, read-only code & architecture review of the handoff context and git diff above.\n" +
+			"Format your review concisely using:\n" +
+			"### Verdict\n`PASS` or `CHANGES_REQUESTED`\n" +
+			"### Findings\nBullet each concrete bug, edge case, or missing verification with `[P1]` / `[P2]` / `[P3]` and `file:line`.\n" +
+			"### Verification\nList checks that pass or still need to run.\n\n")
 	}
 	if strings.TrimSpace(req.Instruction) != "" {
 		sb.WriteString(strings.TrimSpace(req.Instruction))
@@ -582,8 +841,47 @@ func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawM
 			return nil, protocol.NewRPCError(protocol.CodeHarnessError, err.Error()), true
 		}
 		return map[string]any{"run": run}, nil, true
+
+	case "harness.apply_review_fix":
+		var req ReviewFixRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, protocol.NewRPCError(protocol.CodeInvalidParams, err.Error()), true
+		}
+		fixRun, err := m.ApplyReviewFix(ctx, req)
+		if err != nil {
+			return nil, protocol.NewRPCError(protocol.CodeHarnessError, err.Error()), true
+		}
+		return map[string]any{"run": fixRun}, nil, true
+
+	case "harness.dismiss_review":
+		var p struct {
+			ReviewRunID string `json:"review_run_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || p.ReviewRunID == "" {
+			return nil, protocol.NewRPCError(protocol.CodeInvalidParams, "review_run_id is required"), true
+		}
+		return map[string]any{"ok": m.DismissReview(p.ReviewRunID)}, nil, true
 	}
 	return nil, nil, false
+}
+
+func parsePipelineAndWorkflowPrompt(prompt string) (string, bool) {
+	trimmed := strings.TrimSpace(prompt)
+	low := strings.ToLower(trimmed)
+	autoRev := false
+	for _, pfx := range []string{"/pipeline", "/pipe"} {
+		if low == pfx {
+			trimmed = ""
+			autoRev = true
+			break
+		}
+		if strings.HasPrefix(low, pfx+" ") || strings.HasPrefix(low, pfx+"\n") || strings.HasPrefix(low, pfx+"\t") {
+			trimmed = strings.TrimSpace(trimmed[len(pfx):])
+			autoRev = true
+			break
+		}
+	}
+	return expandSlashWorkflowPrompt(trimmed), autoRev
 }
 
 func expandSlashWorkflowPrompt(prompt string) string {
@@ -598,7 +896,7 @@ func expandSlashWorkflowPrompt(prompt string) string {
 [Interactive Design Interview Mode (/grill-me)]
 Before writing implementation code, interview the user step-by-step to resolve ambiguities, design decisions, and edge cases for: %s
 - Ask 1 to 3 concise, high-impact questions per round.
-- Prefer your structured question tool (ask_question / AskUserQuestion / request_user_input) with concrete options (putting (Recommended) first), or numbered options if no question tool is available.
+- Use your question mechanism (structured question tool in CLI harnesses, or <OPENREINS_QUESTIONS> JSON block if instructed by <OPENREINS_REMOTE_PROTOCOL>) with concrete options (putting (Recommended) first).
 - Wait for the user's response after each round until design alignment is complete.`, rest)
 	}
 	return prompt

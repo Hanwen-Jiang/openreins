@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
   ChevronDown,
@@ -103,6 +103,10 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
 
   const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string>("");
+  const selectedRunIdRef = useRef("");
+  selectedRunIdRef.current = selectedRunId;
+  const runsRef = useRef<Record<string, ActiveRun>>({});
+  runsRef.current = runs;
   const [transcript, setTranscript] = useState<TranscriptEvent[]>([]);
 
   const [harness, setHarness] = useState("antigravity");
@@ -162,6 +166,8 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
     return rpc.onNotification((n) => {
       if (n.method === "harness.event") {
         const ev = n.params as LiveHarnessEvent;
+        const curSelId = selectedRunIdRef.current;
+        const curSelRun = curSelId ? runsRef.current[curSelId] : undefined;
         setRuns((prev) => {
           const cur = prev[ev.run_id] || {
             run_id: ev.run_id,
@@ -180,9 +186,26 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
               session_id: ev.session_id || cur.session_id,
               status: ev.status || cur.status,
               events: nextEvents,
+              pipeline_role: ev.pipeline_role ?? cur.pipeline_role,
+              auto_review: ev.auto_review ?? cur.auto_review,
+              reviewer_harness: ev.reviewer_harness ?? cur.reviewer_harness,
+              origin_harness: ev.origin_harness ?? cur.origin_harness,
+              origin_session_id: ev.origin_session_id ?? cur.origin_session_id,
+              origin_scope: ev.origin_scope ?? cur.origin_scope,
+              linked_run_id: ev.linked_run_id || cur.linked_run_id,
+              review_dismissed: ev.review_dismissed ?? cur.review_dismissed,
             },
           };
         });
+        if (
+          ev.pipeline_role === "reviewer" &&
+          ev.run_id !== curSelId &&
+          curSelRun &&
+          (curSelRun.linked_run_id === ev.run_id ||
+            (ev.origin_session_id && curSelRun.session_id === ev.origin_session_id))
+        ) {
+          setSelectedRunId(ev.run_id);
+        }
       }
     });
   }, [rpc]);
@@ -237,6 +260,8 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
     effort: string;
     permissionMode: string;
     attachments: PromptAttachment[];
+    autoReview?: boolean;
+    reviewerHarness?: string;
   }) => {
     if (!rpc) return;
     setErr("");
@@ -251,6 +276,8 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
         model: payload.model,
         effort: payload.effort,
         permission_mode: payload.permissionMode,
+        auto_review: payload.autoReview,
+        reviewer_harness: payload.reviewerHarness,
         attachments: payload.attachments.map((a) => ({
           name: a.name,
           mime_type: a.mime_type,
@@ -266,6 +293,67 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const triggerReview = async (targetReviewer?: string) => {
+    if (!rpc) return;
+    const srcRun = selectedRunId ? runs[selectedRunId] : null;
+    const srcHarness = srcRun?.harness || selectedSession?.harness;
+    const srcSessionID = srcRun?.session_id || selectedSession?.id;
+    const srcScope = srcRun?.scope || selectedSession?.scope || scope;
+    const srcRoot = srcRun?.root_id || rootId;
+    if (!srcHarness || !srcSessionID) return;
+    const revH = targetReviewer || (srcHarness === "codex" ? "claude-code" : "codex");
+    setErr("");
+    try {
+      const res = await rpc.call<{ run: ActiveRun }>("harness.handoff", {
+        source_harness: srcHarness,
+        source_session_id: srcSessionID,
+        source_scope: srcScope,
+        target_harness: revH,
+        target_scope: scope,
+        root_id: srcRoot,
+        mode: "review",
+        origin_harness: srcHarness,
+        origin_session_id: srcSessionID,
+        origin_scope: srcScope,
+      });
+      setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
+      setSelectedRunId(res.run.run_id);
+      setSelectedSession(null);
+    } catch (ex: any) {
+      setErr(ex.message || "Failed to trigger cross-harness review");
+    }
+  };
+
+  const applyReviewFix = async (extraNote?: string) => {
+    if (!rpc || !activeRun) return;
+    setErr("");
+    try {
+      const res = await rpc.call<{ run: ActiveRun }>("harness.apply_review_fix", {
+        review_run_id: activeRun.run_id,
+        writer_harness: activeRun.origin_harness,
+        writer_session_id: activeRun.origin_session_id,
+        writer_scope: activeRun.origin_scope,
+        root_id: activeRun.root_id || rootId,
+        extra_note: extraNote,
+      });
+      setRuns((prev) => ({ ...prev, [res.run.run_id]: res.run }));
+      setSelectedRunId(res.run.run_id);
+      setSelectedSession(null);
+    } catch (ex: any) {
+      setErr(ex.message || "Failed to send review feedback for fixing");
+    }
+  };
+
+  const dismissReview = async () => {
+    if (!rpc || !activeRun) return;
+    await rpc.call("harness.dismiss_review", { review_run_id: activeRun.run_id }).catch(() => {});
+    setRuns((prev) => {
+      const cur = prev[activeRun.run_id];
+      if (!cur) return prev;
+      return { ...prev, [activeRun.run_id]: { ...cur, review_dismissed: true } };
+    });
   };
 
   const approveTool = async (
@@ -780,7 +868,17 @@ export const HarnessesView: React.FC<Props> = ({ rpc, hostInfo, queuedPrompt }) 
               loading={transcriptLoading}
               isRunning={isActiveRunning}
               showThinking={!monitorInfo}
+              activeRun={activeRun}
+              currentHarness={activeRun?.harness || selectedSession?.harness || harness}
+              hasTargetSession={Boolean(selectedSession)}
               onApprove={approveTool}
+              onTriggerReview={triggerReview}
+              onApplyReviewFix={applyReviewFix}
+              onDismissReview={dismissReview}
+              onSelectRun={(rid) => {
+                setSelectedSession(null);
+                setSelectedRunId(rid);
+              }}
             />
           )}
         </div>

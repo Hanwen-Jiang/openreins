@@ -453,3 +453,57 @@ func TestStructuredQuestionBrokerAndParsers(t *testing.T) {
 		t.Fatalf("unexpected Claude updatedInput answers: %+v", updated)
 	}
 }
+
+func TestOpenReinsQuestionsTagAndPipelineHelpers(t *testing.T) {
+	// 1. <OPENREINS_QUESTIONS> extraction (with and without ```json fence)
+	raw1 := "Here are the options.\n\n<OPENREINS_QUESTIONS>\n```json\n[{\"header\":\"Scope\",\"question\":\"Which area?\",\"multi_select\":false,\"options\":[\"(Recommended) Feishu\",\"Web\"]}]\n```\n</OPENREINS_QUESTIONS>\n\nWaiting for choice."
+	clean1, qs1, ok1 := ParseOpenReinsQuestionsTag(raw1)
+	if !ok1 || len(qs1) != 1 || qs1[0].Question != "Which area?" || strings.Contains(clean1, "OPENREINS_QUESTIONS") || !strings.Contains(clean1, "Here are the options.") {
+		t.Fatalf("ParseOpenReinsQuestionsTag fenced failed: ok=%v clean=%q qs=%+v", ok1, clean1, qs1)
+	}
+
+	raw2 := `<OPENREINS_QUESTIONS>[{"question":"Deploy now?","options":["Yes","No"]}]</OPENREINS_QUESTIONS>`
+	clean2, qs2, ok2 := ParseOpenReinsQuestionsTag(raw2)
+	if !ok2 || len(qs2) != 1 || qs2[0].Question != "Deploy now?" || clean2 != "" {
+		t.Fatalf("ParseOpenReinsQuestionsTag bare failed: ok=%v clean=%q qs=%+v", ok2, clean2, qs2)
+	}
+
+	// 2. extractUserRequestBody strips <OPENREINS_REMOTE_PROTOCOL>
+	reqBody := "Hello world" + agRemoteProtocolBlock
+	if got := extractUserRequestBody(reqBody); got != "Hello world" {
+		t.Fatalf("expected stripped remote protocol block, got %q", got)
+	}
+
+	// 3. inspectAGOpenReinsQuestion detection & clearing on USER_INPUT
+	tmpHome := t.TempDir()
+	cid := "22222222-3333-4444-5555-666666666666"
+	logDir := filepath.Join(tmpHome, ".gemini", "antigravity", "brain", cid, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tPath := filepath.Join(logDir, "transcript.jsonl")
+	lineQ := `{"step_index":2,"type":"PLANNER_RESPONSE","content":"Please pick:\n<OPENREINS_QUESTIONS>[{\"question\":\"Method?\",\"options\":[\"A\",\"B\"]}]</OPENREINS_QUESTIONS>"}` + "\n"
+	if err := os.WriteFile(tPath, []byte(lineQ), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	step, iq, _, pend := inspectAGOpenReinsQuestion(tmpHome, cid)
+	if !pend || step != 2 || len(iq) != 1 || iq[0].Question != "Method?" {
+		t.Fatalf("expected pending OpenReins question at step 2, got step=%d pend=%v iq=%+v", step, pend, iq)
+	}
+	if err := os.WriteFile(tPath, []byte(lineQ+`{"step_index":3,"type":"USER_INPUT","content":"A1: A"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, pend = inspectAGOpenReinsQuestion(tmpHome, cid)
+	if pend {
+		t.Fatal("expected OpenReins question to clear after USER_INPUT step 3")
+	}
+
+	// 4. DefaultReviewerFor & parsePipelineAndWorkflowPrompt
+	if DefaultReviewerFor("antigravity") != "codex" || DefaultReviewerFor("claude-code") != "codex" || DefaultReviewerFor("codex") != "claude-code" {
+		t.Fatalf("unexpected DefaultReviewerFor mapping")
+	}
+	pTxt, autoRev := parsePipelineAndWorkflowPrompt("/pipeline /grill-me design auth")
+	if !autoRev || !strings.Contains(pTxt, "[Interactive Design Interview Mode (/grill-me)]") || !strings.Contains(pTxt, "design auth") {
+		t.Fatalf("unexpected pipeline+workflow expansion: autoRev=%v pTxt=%q", autoRev, pTxt)
+	}
+}

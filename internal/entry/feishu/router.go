@@ -36,6 +36,8 @@ type ChatPrefs struct {
 	Model           string `json:"model,omitempty"`
 	Effort          string `json:"effort,omitempty"`
 	PermissionMode  string `json:"permission_mode,omitempty"`
+	AutoReview      bool   `json:"auto_review,omitempty"`
+	ReviewerHarness string `json:"reviewer_harness,omitempty"`
 }
 
 // SessionStore persists Feishu message/thread bindings and #index session caches with 0600 permissions.
@@ -503,19 +505,21 @@ func isKnownHarnessName(raw string) bool {
 
 // DispatchPlan represents the parsed action from a Feishu message.
 type DispatchPlan struct {
-	Action         string // "help" | "hosts" | "roots" | "projects" | "project_group" | "sync_projects" | "bind_project" | "cd" | "use" | "models" | "model" | "mode" | "sessions" | "handoff" | "clear" | "run"
-	Mode           string // "new" | "continue_quoted" | "continue_id" | "continue_index" | "continue_last"
-	ExplicitNew    bool
-	Harness        string
-	TargetHarness  string
-	TargetRoot     string
-	TargetSession  string
-	TargetIndex    int
-	Model          string
-	Effort         string
-	PermissionMode string
-	Mentions       []string
-	Instruction    string
+	Action          string // "help" | "hosts" | "roots" | "projects" | "project_group" | "sync_projects" | "bind_project" | "cd" | "use" | "models" | "model" | "mode" | "autoreview" | "review_last" | "sessions" | "handoff" | "clear" | "run"
+	Mode            string // "new" | "continue_quoted" | "continue_id" | "continue_index" | "continue_last"
+	ExplicitNew     bool
+	Harness         string
+	TargetHarness   string
+	TargetRoot      string
+	TargetSession   string
+	TargetIndex     int
+	Model           string
+	Effort          string
+	PermissionMode  string
+	AutoReview      bool
+	ReviewerHarness string
+	Mentions        []string
+	Instruction     string
 }
 
 var (
@@ -642,6 +646,19 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return parseModelPlan(rest)
 		case "mode", "perm", "permissions":
 			return &DispatchPlan{Action: "mode", PermissionMode: strings.ToLower(strings.TrimSpace(rest))}
+		case "autoreview", "auto-review":
+			return &DispatchPlan{Action: "autoreview", TargetHarness: strings.TrimSpace(rest)}
+		case "review", "review-last":
+			return &DispatchPlan{Action: "review_last", TargetHarness: normalizeHarnessAlias(rest)}
+		case "pipeline", "pipe":
+			if strings.TrimSpace(rest) == "" {
+				return &DispatchPlan{Action: "autoreview"}
+			}
+			p := finalizePlan(resolveBody(defaultHarness, rest, quoted))
+			if p != nil {
+				p.AutoReview = true
+			}
+			return p
 		case "clear", "reset":
 			return &DispatchPlan{Action: "clear"}
 		case "list", "ls", "sessions":
@@ -717,6 +734,10 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return &DispatchPlan{Action: "models"}
 		case "mode", "/mode", "permissions", "/permissions":
 			return &DispatchPlan{Action: "mode"}
+		case "autoreview", "/autoreview", "auto-review", "自动审阅":
+			return &DispatchPlan{Action: "autoreview"}
+		case "review-last", "/review-last", "审阅":
+			return &DispatchPlan{Action: "review_last"}
 		case "clear", "/clear":
 			return &DispatchPlan{Action: "clear"}
 		}
@@ -727,6 +748,19 @@ func ParseMessage(rawText string, quoted *SessionBinding, defaultHarness string,
 			return parseModelPlan(rest)
 		case "/mode", "mode", "/permissions", "permissions":
 			return &DispatchPlan{Action: "mode", PermissionMode: strings.ToLower(strings.TrimSpace(rest))}
+		case "/autoreview", "autoreview", "/auto-review":
+			return &DispatchPlan{Action: "autoreview", TargetHarness: strings.TrimSpace(rest)}
+		case "/review-last", "review-last", "审阅":
+			return &DispatchPlan{Action: "review_last", TargetHarness: normalizeHarnessAlias(rest)}
+		case "/pipeline", "/pipe":
+			if strings.TrimSpace(rest) == "" {
+				return &DispatchPlan{Action: "autoreview"}
+			}
+			p := finalizePlan(resolveBody(defaultHarness, rest, quoted))
+			if p != nil {
+				p.AutoReview = true
+			}
+			return p
 		case "/use", "use":
 			return &DispatchPlan{Action: "use", Harness: normalizeHarnessAlias(rest)}
 		case "/cd":

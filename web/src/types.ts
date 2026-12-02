@@ -187,10 +187,19 @@ export interface ActiveRun {
   harness: string;
   scope: string;
   root_id?: string;
+  sub_path?: string;
   session_id: string;
   status: string;
   events: TranscriptEvent[];
   started_at: number;
+  pipeline_role?: "" | "writer" | "reviewer" | "fixer";
+  auto_review?: boolean;
+  reviewer_harness?: string;
+  origin_harness?: string;
+  origin_session_id?: string;
+  origin_scope?: string;
+  linked_run_id?: string;
+  review_dismissed?: boolean;
 }
 
 export interface LiveHarnessEvent {
@@ -200,6 +209,14 @@ export interface LiveHarnessEvent {
   session_id: string;
   status?: string;
   event: TranscriptEvent;
+  pipeline_role?: "" | "writer" | "reviewer" | "fixer";
+  auto_review?: boolean;
+  reviewer_harness?: string;
+  origin_harness?: string;
+  origin_session_id?: string;
+  origin_scope?: string;
+  linked_run_id?: string;
+  review_dismissed?: boolean;
 }
 
 export interface ModelOption {
